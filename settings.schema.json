@@ -11,7 +11,7 @@
       "type": "integer",
       "title": "内置 Agent HTTP 端口",
       "group": "连接",
-      "description": "内置 Agent 只在本机回环地址 127.0.0.1 监听 HTTP（仅 POST /api，所有请求均需 Bearer 会话令牌鉴权）。若端口已被其它窗口或外部 Agent 会话占用，会自动顺延到下一个空闲端口（如 8564）。",
+      "description": "内置 Agent 只在本机回环地址 127.0.0.1 监听 HTTP（仅 POST /api）：每次业务调用前先经挑战应答验证对端持有本会话密钥且属于目标 PID，业务参数与令牌只放在加密并带 HMAC 的信封里传输。若端口已被其它窗口或外部 Agent 会话占用，会自动顺延到下一个空闲端口（如 8564）。",
       "default": 8563
     },
     "appPort": {

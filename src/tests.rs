@@ -93,7 +93,7 @@ public class OrderService {
 
 const JPS: &str = "800 /opt/jenkins/jenkins.war --httpPort=7000\n\
 14294 com.dbin.demoboot3.Demoboot3Application -Dspring.output.ansi.enabled=always\n\
-14391 /Users/dbin/plugin/dbin-agent-1.0.1.jar 14294 8563\n\
+14391 /Users/dbin/plugin/dbin-agent-1.0.2.jar 14294 8563\n\
 20156 com.demo.DemoApp\n\
 20995 jdk.jcmd/sun.tools.jps.Jps -lvm\n";
 
@@ -103,6 +103,7 @@ fn line_of(src: &str, needle: &str) -> u32 {
 
 thread_local! {
     static AGENT_TOKENS: std::cell::RefCell<std::collections::HashMap<u16, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static AGENT_PIDS: std::cell::RefCell<std::collections::HashMap<u16, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static ATTACH_STDINS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -110,18 +111,18 @@ fn attach_token_for(port: u16) -> Option<String> {
     AGENT_TOKENS.with(|m| m.borrow().get(&port).cloned())
 }
 
-fn bearer_of(req: &openidea_plugin::HttpRequest) -> Option<&str> {
-    req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Authorization")).and_then(|(_, v)| v.strip_prefix("Bearer "))
-}
-
-fn unauthorized_response() -> HttpResponse {
-    let mut r = json_response(401, r#"{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}"#);
-    r.headers.push(("WWW-Authenticate".to_owned(), "Bearer realm=\"dbin-agent\"".to_owned()));
+fn protocol_response(token: &str, pid: &str, req: &openidea_plugin::HttpRequest, on_action: &dyn Fn(&Value) -> Option<Value>) -> HttpResponse {
+    let (status, body) = agent::test_server::reply(token, pid, req.body.as_deref().unwrap_or_default(), on_action);
+    let mut r = json_response(status, &body.to_string());
+    if status == 401 {
+        r.headers.push(("WWW-Authenticate".to_owned(), "HMAC-SHA256 realm=\"dbin-agent\"".to_owned()));
+    }
     r
 }
 
 fn base_host() -> MockHost {
     AGENT_TOKENS.with(|m| m.borrow_mut().clear());
+    AGENT_PIDS.with(|m| m.borrow_mut().clear());
     ATTACH_STDINS.with(|v| v.borrow_mut().clear());
     let host = MockHost::install().with_capabilities(&CAPS);
     host.set_project_root(Some("/project"));
@@ -200,6 +201,7 @@ fn attach_succeeds(host: &MockHost) {
         assert!(args.iter().all(|a| !a.contains(&token)), "token must not appear in java argv");
         ATTACH_STDINS.with(|v| v.borrow_mut().push(token.clone()));
         AGENT_TOKENS.with(|m| { m.borrow_mut().insert(port, token); });
+        AGENT_PIDS.with(|m| { m.borrow_mut().insert(port, args.get(2).cloned().unwrap_or_else(|| "14294".into())); });
         Ok(ProcessOutput {
             status: Some(0),
             stdout: format!("dbin-agent attached to pid {} on 127.0.0.1:{}\n", args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default()),
@@ -229,30 +231,15 @@ fn agent_ok(extra: Value) -> Value {
 /// 响应内置 Agent 的 JSON API（version / stop / springProperty / jacksonReady / invoke）
 /// 以及 :8080 上的示例应用。`on_action` 可针对特定请求返回自定义 JSON 响应。
 fn network(host: &MockHost, on_action: impl Fn(&Value) -> Option<Value> + 'static) {
+    let on_action = std::cell::RefCell::new(on_action);
     host.on_fetch(move |req| {
         if req.url == "http://127.0.0.1:8563/api" || req.url == "http://127.0.0.1:8564/api" {
             let port: u16 = if req.url.contains(":8564") { 8564 } else { 8563 };
             let Some(expected) = attach_token_for(port) else {
                 return Err(Error::Failed("connection refused".into()));
             };
-            let bearer = bearer_of(req).unwrap_or("");
-            if expected != bearer {
-                return Ok(unauthorized_response());
-            }
-            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
-            if let Some(reply) = on_action(&payload) {
-                return Ok(json_response(200, &reply.to_string()));
-            }
-            let reply = match payload["action"].as_str().unwrap_or("") {
-                // 默认不报告具体 PID（模拟归属未知的监听会话）；需要指定归属的用例通过 on_action 覆盖 version。
-                "version" => agent_ok(json!({ "agent": "dbin-agent", "version": "1.0.1" })),
-                "stop" => agent_ok(json!({})),
-                "springProperty" => agent_ok(json!({ "value": null })),
-                "jacksonReady" => agent_ok(json!({ "ready": false })),
-                "invoke" => agent_ok(json!({ "value": "hi bob 7" })),
-                other => json!({ "state": "FAILED", "message": format!("unexpected action {other}") }),
-            };
-            return Ok(json_response(200, &reply.to_string()));
+            let pid = AGENT_PIDS.with(|m| m.borrow().get(&port).cloned()).unwrap_or_else(|| "14294".to_owned());
+            return Ok(protocol_response(&expected, &pid, req, &|payload| on_action.borrow()(payload)));
         }
         if req.url.starts_with("http://127.0.0.1:8080") {
             return Ok(json_response(200, r#"{"name":"theonefx","age":666}"#));
@@ -268,12 +255,35 @@ fn send(plugin: &mut DbinDebugTools, host: &MockHost, message: Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// 所有发往内置 Agent `/api` 的请求体（已解析为 JSON）。
+fn open_envelope(req_body: &[u8]) -> Option<Value> {
+    let raw: Value = serde_json::from_slice(req_body).ok()?;
+    if raw.get("sealed").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let nonce = raw.get("nonce")?.as_str()?;
+    let data = raw.get("data")?.as_str()?;
+    let mac = raw.get("mac")?.as_str()?;
+    let tokens = AGENT_TOKENS.with(|m| m.borrow().values().cloned().collect::<Vec<_>>());
+    for tok in &tokens {
+        let (_, km, ke) = agent::crypto::session_keys(tok);
+        let expected = agent::crypto::to_hex(&agent::crypto::hmac_sha256(&km, format!("req\n{nonce}\n{data}").as_bytes()));
+        if expected == mac {
+            let pt = agent::crypto::xor_stream(&agent::crypto::from_hex(data)?, &ke, nonce)?;
+            if let Ok(v) = serde_json::from_slice::<Value>(&pt) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 发往内置 Agent 的业务请求（用测试记录的会话密钥解密密文信封后还原为内层 JSON，
+/// 外加未加密的零秘密 challenge 请求），用于断言 stop/version 是否被发送。
 fn api_requests(host: &MockHost) -> Vec<Value> {
     host.requests()
         .iter()
-        .filter(|r| r.url.ends_with("/api"))
-        .filter_map(|r| serde_json::from_slice(r.body.as_deref()?).ok())
+        .filter(|r| r.url.ends_with("/api") && r.url.starts_with("http://127.0.0.1:856"))
+        .filter_map(|r| open_envelope(r.body.as_deref()?))
         .collect()
 }
 
@@ -426,7 +436,7 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     assert_eq!(target["reason"], "主类匹配");
     assert_eq!(list.iter().find(|p| p["pid"] == "20156").unwrap()["matched"], false);
 
-    // 先 jps -lvm，再 java -jar <私有目录>/dbin-agent-1.0.1.jar <pid> <httpPort>，然后 JSON API 探测。
+    // 先 jps -lvm，再 java -jar <私有目录>/dbin-agent-1.0.2.jar <pid> <httpPort>，然后 JSON API 探测。
     let runs = host.process_runs();
     assert_eq!(runs[0].program, "jps");
     assert_eq!(runs[0].args, ["-lvm"]);
@@ -442,13 +452,12 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     let stdin_token = ATTACH_STDINS.with(|v| v.borrow().last().cloned()).expect("token passed on stdin");
     assert_eq!(stdin_token.len(), 64);
     assert!(!reply.to_string().contains(&stdin_token), "session token must never be sent to the webview");
-    let dummy_auth = format!("Bearer {}", "0".repeat(64));
-    assert!(host.requests().iter().filter(|r| r.url.ends_with(":8563/api")).all(|r| {
-        r.headers.iter().any(|(k, v)| k == "Authorization" && (v == &format!("Bearer {stdin_token}") || v == &dummy_auth))
-    }), "every agent API request carries Bearer auth (only pre-attach port probe uses dummy token)");
+    let agent_reqs: Vec<_> = host.requests().into_iter().filter(|r| r.url.ends_with(":8563/api")).collect();
+    assert!(agent_reqs.iter().all(|r| r.headers.iter().all(|(k, _)| k != "Authorization")), "no plaintext bearer header is ever sent");
+    assert!(agent_reqs.iter().any(|r| String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("\"sealed\":true")), "sealed business envelopes are sent");
     assert!(host.requests().iter().all(|r| {
         !r.url.contains(&stdin_token) && !String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains(&stdin_token)
-    }), "session token only ever travels in the Authorization header");
+    }), "session token must never appear in URL, plaintext header or outer request body");
 
     // Agent 释放路径在插件私有目录下，不落在工程目录内。
     let plugin_dir = openidea_plugin::host::fs::plugin_dir().unwrap();
@@ -646,6 +655,40 @@ fn jvm_call_reports_instance_source_via_from_agent() {
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["display"], "fresh instance");
     assert_eq!(result["via"], "newInstance");
+}
+
+#[test]
+fn jvm_invoke_aborts_and_expires_binding_when_saved_port_is_taken_by_another_service() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |_| None);
+    let mut plugin = DbinDebugTools::default();
+    send(&mut plugin, &host, json!({"type": "targets"}));
+    assert!(plugin.windows.values().any(|w| w.bound.is_some()), "bound after targets");
+
+    // 原 JVM 退出，8563 端口被另一个本地 HTTP 服务接管：记录一切收到的字节并返回 200。
+    let captured: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let cap2 = captured.clone();
+    let session_token = ATTACH_STDINS.with(|v| v.borrow().last().cloned()).unwrap_or_default();
+    host.on_fetch(move |req| {
+        cap2.borrow_mut().push(format!("{} {} headers={:?} body={}",
+            req.method, req.url, req.headers,
+            String::from_utf8_lossy(req.body.as_deref().unwrap_or_default())));
+        Ok(json_response(200, r#"{"state":"SUCCEEDED","agent":"dbin-agent","pid":14294,"proof":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#))
+    });
+    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
+    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "jvm", "params": r#"{"name":"ultraSecretUserXYZ","age":42}"#}));
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["code"], json!("binding_expired"), "{result}");
+    assert_eq!(result["bound"], Value::Null, "{result}");
+    assert!(plugin.windows.values().all(|w| w.bound.is_none()), "plugin must drop the expired binding");
+    let sent = captured.borrow().join("\n");
+    assert_eq!(captured.borrow().len(), 1, "only the secret-free challenge may reach the replacement service: {sent}");
+    for leak in ["ultraSecretUserXYZ", &session_token, "greet"] {
+        assert!(!sent.contains(leak), "sensitive data {leak} leaked to replacement service: {sent}");
+    }
 }
 
 #[test]
@@ -875,22 +918,18 @@ fn rebinding_same_live_pid_reuses_session_without_reattaching() {
 fn foreign_agent_on_default_port_is_skipped_and_never_stopped() {
     let host = host_with_jps(JPS);
     attach_succeeds(&host);
-    // 模拟 8563 上已有一个其它会话（未知令牌）的内置 Agent：用本窗口新令牌访问一律 401，
-    // 用无效令牌探测 version 返回 401 + agent 标记（与真实 Agent 行为一致）。
+    // 8563 上已被其它窗口/外部会话的 Agent 占用（持有不同的会话令牌）：模拟真实协议。
+    // 本窗口新令牌在挑战应答阶段就无法通过证明，不会往 8563 发送任何加密业务信封。
     host.on_fetch(|req| {
         if req.url == "http://127.0.0.1:8563/api" {
-            let bearer = bearer_of(req).unwrap_or("");
-            if bearer == "foreign-session-token" {
-                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 99999 })).to_string()));
-            }
-            return Ok(unauthorized_response());
+            return Ok(protocol_response("foreign-session-token-with-64-chars-abcdef0123456789abcd", "99999", req, &|_| None));
         }
         if req.url == "http://127.0.0.1:8564/api" {
-            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
-            if payload["action"] == "version" {
-                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 14294 })).to_string()));
-            }
-            return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
+            // 新挂载到 8564 的 Agent 用本窗口 stdin 中的令牌响应：从 ATTACH_STDINS 取最近一次令牌。
+            let Some(t) = ATTACH_STDINS.with(|v| v.borrow().last().cloned()) else {
+                return Err(Error::Failed("connection refused on 8564 before attach".into()));
+            };
+            return Ok(protocol_response(&t, "14294", req, &|_| None));
         }
         Err(Error::Failed(format!("unexpected url {}", req.url)))
     });
@@ -1063,14 +1102,17 @@ fn jvm_timeouts_use_the_setting_and_suggest_resuming_debug_breakpoints() {
     assert!(err.contains("调试断点") && err.contains("60 秒"), "{err}");
 
     // 请求携带了给 Agent 的 timeoutMs（58.5 秒，给客户端留 1.5 秒余量），且 HTTP 客户端超时为 60 秒。
-    let req = host
+    let (req, sent) = host
         .requests()
         .into_iter()
-        .filter(|r| r.url.ends_with("/api") && String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("\"invoke\""))
+        .filter(|r| r.url.ends_with("/api"))
+        .filter_map(|r| {
+            let inner = open_envelope(r.body.as_deref()?)?;
+            (inner["action"] == "invoke").then(|| (r.clone(), inner))
+        })
         .next()
-        .expect("invoke request");
+        .expect("sealed invoke request");
     assert_eq!(req.timeout_ms, Some(60_000));
-    let sent: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
     assert_eq!(sent["timeoutMs"], 58_500);
 }
 
@@ -1175,25 +1217,20 @@ fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
     host.on_fetch(move |req| {
         if req.url.starts_with("http://127.0.0.1:856") && req.url.ends_with("/api") {
             let port: u16 = req.url.trim_start_matches("http://127.0.0.1:").trim_end_matches("/api").parse().unwrap_or(8563);
-            let bearer = bearer_of(req).unwrap_or("");
             let expected = t_for_fetch.borrow().get(&port).cloned();
             if expected.is_none() || !*r_for_fetch.borrow() {
                 return Err(Error::Failed("connection refused".into()));
             }
-            if expected.as_deref() != Some(bearer) {
-                return Ok(unauthorized_response());
-            }
-            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
-            let action = payload["action"].as_str().unwrap_or("");
-            if action == "stop" {
-                r_for_fetch.replace(false);
-                t_for_fetch.borrow_mut().remove(&port);
-                return Ok(json_response(200, &agent_ok(json!({})).to_string()));
-            }
-            if action == "version" {
-                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 14294, "runtimeName": "14294@host" })).to_string()));
-            }
-            return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
+            let tok_s = expected.unwrap();
+            let r_flag = r_for_fetch.clone();
+            let t_map = t_for_fetch.clone();
+            return Ok(protocol_response(&tok_s, "14294", req, &move |payload| {
+                if payload["action"] == "stop" {
+                    r_flag.replace(false);
+                    t_map.borrow_mut().remove(&port);
+                }
+                None
+            }));
         }
         Err(Error::Failed(format!("unexpected url {}", req.url)))
     });
@@ -1291,16 +1328,13 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
             if req.url == base {
                 let expected = t_fetch.borrow().get(&port).cloned();
                 let Some(expected) = expected else { return Err(Error::Failed("connection refused".into())) };
-                let bearer = bearer_of(req).unwrap_or("");
-                if expected != bearer {
-                    return Ok(unauthorized_response());
-                }
-                let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
-                let action = payload["action"].as_str().unwrap_or("");
-                if action == "version" {
-                    return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": pid, "runtimeName": format!("{pid}@host") })).to_string()));
-                }
-                return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
+                return Ok(protocol_response(&expected, &pid.to_string(), req, &|payload| {
+                    if payload["action"] == "version" {
+                        Some(agent_ok(json!({ "agent": "dbin-agent", "pid": pid, "runtimeName": format!("{pid}@host") })))
+                    } else {
+                        Some(agent_ok(json!({ "value": null, "ready": false })))
+                    }
+                }));
             }
         }
         Err(Error::Failed(format!("unexpected url {}", req.url)))

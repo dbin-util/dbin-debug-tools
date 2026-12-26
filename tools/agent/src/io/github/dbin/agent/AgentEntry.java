@@ -12,18 +12,18 @@ import java.lang.reflect.Method;
  * Entry point of dbin-agent.jar.
  *
  * External launcher mode (`java -jar dbin-agent.jar <pid> <httpPort>`):
- * the per-session bearer token is read from standard input (never from command
+ * the per-session secret token is read from standard input (never from command
  * line arguments, never logged). It is then handed to `loadAgent` through the
  * JVM Attach API's in-process agent argument string, which is not part of the
  * target process's OS command line and is not printed by jps.
  *
  * In-process agent mode (`agentmain`): starts a small JDK HttpServer bound
  * strictly to 127.0.0.1 on the requested port, serving only `/api` and
- * requiring `Authorization: Bearer <token>`. If no valid token is supplied the
+ * verifying a pre-flight HMAC challenge proof and opening HMAC-authenticated, encrypted envelopes. If no valid token is supplied the
  * agent refuses to start (fail closed). No network download, no outbound calls.
  */
 public final class AgentEntry {
-    public static final String VERSION = "1.0.1";
+    public static final String VERSION = "1.0.2";
 
     private AgentEntry() {}
 

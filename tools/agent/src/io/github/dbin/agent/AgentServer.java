@@ -14,6 +14,9 @@ import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,45 +28,145 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Loopback-only HTTP server running inside the target JVM.
- * Serves only POST /api, and every request (including version and stop) must
- * authenticate with `Authorization: Bearer <token>`. Only the SHA-256 of the
- * token is retained in memory; tokens are never logged.
+ *
+ * Serves only POST /api and knows exactly two request shapes:
+ *  1. Unauthenticated, secret-free pre-flight handshake:
+ *     {"action":"challenge","nonce":"<32 lower hex>"} -> returns HMAC-SHA256 proof of
+ *     ("server\n<pid>\n<nonce>") keyed by kSrv plus the JVM pid. This lets the client
+ *     prove it is talking to the attached agent BEFORE sending any invocation data.
+ *  2. Sealed, authenticated envelopes for every real action (version, stop,
+ *     springProperty, jacksonReady, invoke):
+ *     {"sealed":true,"nonce":"<32 hex>","data":"<hex ciphertext>","mac":"<64 hex>"}.
+ *     Method names, arguments and the session token travel only inside the ciphertext,
+ *     encrypted under kEnc (SHA-256 counter keystream XOR) with HMAC-SHA256 integrity
+ *     under kMac. The inner JSON must carry the session token (checked against the
+ *     SHA-256 retained in memory) and this JVM's PID. Responses are likewise sealed
+ *     with a fresh server nonce and bound to the request nonce.
+ *
+ * Only the SHA-256 of the session token is retained in memory (keys are derived from
+ * that hash); raw tokens and plaintext payloads are never logged. There are no other
+ * endpoints, no Telnet listener and no outbound HTTP/version checks.
  */
 final class AgentServer {
     private static final List<AgentServer> ACTIVE = new ArrayList<AgentServer>();
     private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private final HttpServer server;
     private final ExecutorService httpPool;
     private final ExecutorService workerPool;
     private final byte[] tokenHash;
+    private final byte[] kSrv;
+    private final byte[] kMac;
+    private final byte[] kEnc;
+    private final String pid;
     private volatile boolean stopped;
 
     private AgentServer(HttpServer server, String token) {
         this.server = server;
-        this.tokenHash = sha256(token);
+        this.tokenHash = sha256(token.getBytes(StandardCharsets.UTF_8));
+        this.kSrv = derive("dbin-srv-v1:", tokenHash);
+        this.kMac = derive("dbin-mac-v1:", tokenHash);
+        this.kEnc = derive("dbin-enc-v1:", tokenHash);
+        String runtime = ManagementFactory.getRuntimeMXBean().getName();
+        this.pid = runtime.contains("@") ? runtime.substring(0, runtime.indexOf('@')) : runtime;
         this.httpPool = Executors.newFixedThreadPool(4, daemonFactory("dbin-agent-http"));
         this.workerPool = Executors.newCachedThreadPool(daemonFactory("dbin-agent-invoke"));
     }
 
-    private static byte[] sha256(String value) {
+    private static byte[] derive(String label, byte[] keySeed) {
+        byte[] l = label.getBytes(StandardCharsets.US_ASCII);
+        byte[] in = new byte[l.length + keySeed.length];
+        System.arraycopy(l, 0, in, 0, l.length);
+        System.arraycopy(keySeed, 0, in, l.length, keySeed.length);
+        return sha256(in);
+    }
+
+    private static byte[] sha256(byte[] value) {
         try {
-            return java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8));
-        } catch (java.security.NoSuchAlgorithmException e) {
+            return MessageDigest.getInstance("SHA-256").digest(value);
+        } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 
-    private boolean authorized(HttpExchange exchange) {
-        String header = exchange.getRequestHeaders().getFirst("Authorization");
-        if (header == null || !header.startsWith("Bearer ")) return false;
-        String presented = header.substring(7).trim();
-        if (presented.isEmpty()) return false;
-        return java.security.MessageDigest.isEqual(tokenHash, sha256(presented));
+    private static byte[] hmac(byte[] key, byte[] value) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return mac.doFinal(value);
+        } catch (Exception e) {
+            throw new IllegalStateException("HmacSHA256 unavailable", e);
+        }
+    }
+
+    private static String hmacHex(byte[] key, String value) {
+        return toHex(hmac(key, value.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    private static String toHex(byte[] data) {
+        char[] out = new char[data.length * 2];
+        for (int i = 0; i < data.length; i++) {
+            int v = data[i] & 0xff;
+            out[i * 2] = HEX[v >>> 4];
+            out[i * 2 + 1] = HEX[v & 0x0f];
+        }
+        return new String(out);
+    }
+
+    private static byte[] fromHex(String s) {
+        if (s == null || (s.length() & 1) != 0) return null;
+        int n = s.length() / 2;
+        byte[] out = new byte[n];
+        for (int i = 0; i < n; i++) {
+            int hi = Character.digit(s.charAt(i * 2), 16);
+            int lo = Character.digit(s.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static boolean isLowerHex(String s, int len) {
+        if (s == null || s.length() != len) return false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    private static String randomNonce() {
+        byte[] b = new byte[16];
+        RANDOM.nextBytes(b);
+        return toHex(b);
+    }
+
+    /** Keystream = SHA-256(kEnc || nonceRaw16 || counterBE8) blocks, XORed with data. */
+    private static byte[] xorStream(byte[] data, byte[] key, String nonceHex) throws Exception {
+        byte[] nonce = fromHex(nonceHex);
+        if (nonce == null || nonce.length != 16) throw new IllegalArgumentException("bad nonce");
+        byte[] out = new byte[data.length];
+        long counter = 0;
+        for (int off = 0; off < data.length; off += 32) {
+            byte[] ctr = new byte[8];
+            for (int j = 0; j < 8; j++) ctr[7 - j] = (byte) (counter >>> (8 * j));
+            counter++;
+            byte[] input = new byte[key.length + nonce.length + 8];
+            System.arraycopy(key, 0, input, 0, key.length);
+            System.arraycopy(nonce, 0, input, key.length, nonce.length);
+            System.arraycopy(ctr, 0, input, key.length + nonce.length, 8);
+            byte[] stream = sha256(input);
+            int limit = Math.min(32, data.length - off);
+            for (int j = 0; j < limit; j++) out[off + j] = (byte) (data[off + j] ^ stream[j]);
+        }
+        return out;
     }
 
     private static ThreadFactory daemonFactory(final String prefix) {
@@ -101,7 +204,7 @@ final class AgentServer {
             http.setExecutor(instance.httpPool);
             http.start();
             ACTIVE.add(instance);
-            System.out.println("[dbin-agent] listening on http://127.0.0.1:" + port + "/api (loopback only, bearer token required)");
+            System.out.println("[dbin-agent] listening on http://127.0.0.1:" + port + "/api (loopback only, challenge + sealed envelopes)");
         }
     }
 
@@ -123,19 +226,12 @@ final class AgentServer {
     private void handle(HttpExchange exchange) throws IOException {
         try {
             if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                respond(exchange, 405, fail("仅支持 POST /api"));
+                respond(exchange, 405, fail("仅支持 POST /api"), false);
                 return;
             }
             String path = exchange.getRequestURI().getPath();
             if (!"/api".equals(path)) {
-                respond(exchange, 404, fail("未知路径（请使用 POST /api）"));
-                return;
-            }
-            if (!authorized(exchange)) {
-                Map<String, Object> unauthorized = fail("未授权：缺少或错误的访问令牌");
-                unauthorized.put("code", "unauthorized");
-                unauthorized.put("agent", "dbin-agent");
-                respond(exchange, 401, unauthorized);
+                respond(exchange, 404, fail("未知路径（请使用 POST /api）"), false);
                 return;
             }
             byte[] bytes = readAll(exchange.getRequestBody(), MAX_BODY_BYTES);
@@ -143,15 +239,83 @@ final class AgentServer {
             try {
                 parsed = Json.parse(new String(bytes, StandardCharsets.UTF_8));
             } catch (Throwable t) {
-                respond(exchange, 200, fail("请求 JSON 解析失败：" + safeMsg(t)));
+                respond(exchange, 400, fail("请求 JSON 解析失败"), false);
                 return;
             }
             if (!(parsed instanceof Map<?, ?>)) {
-                respond(exchange, 200, fail("请求必须是 JSON 对象"));
+                respond(exchange, 400, fail("请求必须是 JSON 对象"), false);
                 return;
             }
             @SuppressWarnings("unchecked")
-            Map<String, Object> req = (Map<String, Object>) parsed;
+            Map<String, Object> outer = (Map<String, Object>) parsed;
+
+            String action0 = outer.get("action") == null ? "" : String.valueOf(outer.get("action"));
+            if ("challenge".equals(action0) && !Boolean.TRUE.equals(outer.get("sealed"))) {
+                // Secret-free server authentication handshake. Returns only an HMAC
+                // proof under kSrv (derived from the session key); leaks nothing that
+                // helps an attacker forge a session or decrypt envelopes.
+                String nonce = outer.get("nonce") instanceof String ? (String) outer.get("nonce") : "";
+                if (!isLowerHex(nonce, 32)) {
+                    respond(exchange, 400, fail("nonce 格式不正确"), false);
+                    return;
+                }
+                String proof = hmacHex(kSrv, "server\n" + pid + "\n" + nonce);
+                Map<String, Object> out = ok();
+                out.put("agent", "dbin-agent");
+                out.put("version", AgentEntry.VERSION);
+                out.put("pid", Long.valueOf(pid));
+                out.put("proof", proof);
+                respond(exchange, 200, out, false);
+                return;
+            }
+
+            // Every real action requires a sealed envelope; no plaintext Bearer token
+            // is ever accepted or required on the wire.
+            String reqNonce = outer.get("nonce") instanceof String ? (String) outer.get("nonce") : "";
+            String dataHex = outer.get("data") instanceof String ? (String) outer.get("data") : "";
+            String macHex = outer.get("mac") instanceof String ? (String) outer.get("mac") : "";
+            if (!Boolean.TRUE.equals(outer.get("sealed"))
+                    || !isLowerHex(reqNonce, 32)
+                    || !isLowerHex(macHex, 64)
+                    || dataHex.isEmpty()
+                    || (dataHex.length() & 1) != 0) {
+                respond(exchange, 401, unauthorized(), true);
+                return;
+            }
+            String expectedMac = hmacHex(kMac, "req\n" + reqNonce + "\n" + dataHex);
+            if (!MessageDigest.isEqual(expectedMac.getBytes(StandardCharsets.US_ASCII),
+                    macHex.getBytes(StandardCharsets.US_ASCII))) {
+                respond(exchange, 401, unauthorized(), true);
+                return;
+            }
+            byte[] cipher = fromHex(dataHex);
+            Map<String, Object> req;
+            try {
+                byte[] plain = xorStream(cipher, kEnc, reqNonce);
+                Object innerObj = Json.parse(new String(plain, StandardCharsets.UTF_8));
+                if (!(innerObj instanceof Map<?, ?>)) {
+                    respond(exchange, 401, unauthorized(), true);
+                    return;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> inner = (Map<String, Object>) innerObj;
+                req = inner;
+            } catch (Throwable t) {
+                respond(exchange, 401, unauthorized(), true);
+                return;
+            }
+
+            String presentedToken = req.get("token") instanceof String ? (String) req.get("token") : "";
+            String presentedPid = req.get("pid") == null ? "" : String.valueOf(req.get("pid"));
+            if (!isLowerHex(presentedToken, 64)
+                    || !MessageDigest.isEqual(tokenHash, sha256(presentedToken.getBytes(StandardCharsets.UTF_8)))
+                    || !pid.equals(presentedPid)) {
+                respond(exchange, 401, unauthorized(), true);
+                return;
+            }
+            req.remove("token");
+            req.remove("pid");
+
             Object actionObj = req.get("action");
             String action = actionObj == null ? "" : String.valueOf(actionObj);
 
@@ -161,7 +325,19 @@ final class AgentServer {
             } catch (Throwable t) {
                 response = fail(errorText(t));
             }
-            respond(exchange, 200, response);
+
+            // Seal the response and bind its MAC to the request nonce so a port
+            // replacement cannot replay a recorded response or forge results.
+            String respNonce = randomNonce();
+            String respData = toHex(xorStream(
+                    Json.stringify(response).getBytes(StandardCharsets.UTF_8), kEnc, respNonce));
+            String respMac = hmacHex(kMac, "resp\n" + reqNonce + "\n" + respNonce + "\n" + respData);
+            Map<String, Object> sealed = new LinkedHashMap<String, Object>();
+            sealed.put("sealed", Boolean.TRUE);
+            sealed.put("nonce", respNonce);
+            sealed.put("data", respData);
+            sealed.put("mac", respMac);
+            respond(exchange, 200, sealed, false);
 
             if ("stop".equals(action)) {
                 final List<AgentServer> snapshot;
@@ -186,11 +362,18 @@ final class AgentServer {
             }
         } catch (Throwable t) {
             try {
-                respond(exchange, 200, fail(errorText(t)));
+                respond(exchange, 200, fail(errorText(t)), false);
             } catch (Throwable ignored) {
                 exchange.close();
             }
         }
+    }
+
+    private static Map<String, Object> unauthorized() {
+        Map<String, Object> m = fail("未授权：缺少或错误的会话认证信封");
+        m.put("code", "unauthorized");
+        m.put("agent", "dbin-agent");
+        return m;
     }
 
     private static Map<String, Object> dispatch(String action, Map<String, Object> req, AgentServer self) {
@@ -266,13 +449,13 @@ final class AgentServer {
         return out.toByteArray();
     }
 
-    private static void respond(HttpExchange exchange, int status, Map<String, Object> body) throws IOException {
+    private static void respond(HttpExchange exchange, int status, Map<String, Object> body, boolean challengeHeader) throws IOException {
         byte[] payload = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
         Headers headers = exchange.getResponseHeaders();
         headers.set("Content-Type", "application/json; charset=utf-8");
         headers.set("Connection", "close");
         if (status == 401) {
-            headers.set("WWW-Authenticate", "Bearer realm=\"dbin-agent\"");
+            headers.set("WWW-Authenticate", "HMAC-SHA256 realm=\"dbin-agent\"");
         }
         try {
             exchange.sendResponseHeaders(status, payload.length);

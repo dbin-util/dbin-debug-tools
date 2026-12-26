@@ -827,6 +827,12 @@
       case "result": {
         const tab = tabOfMessage(msg) || state.tab;
         const t = state.tabs[tab];
+        if (msg.bound !== undefined) {
+          // 对端身份/会话认证失败导致绑定失效：立即同步未绑定状态并刷新进程卡片。
+          state.bound = msg.bound || null;
+          renderTargets();
+          if (msg.code === "binding_expired" && msg.error) toast(msg.error, false);
+        }
         if (msg.methodId !== undefined && msg.methodId !== null && t.selected !== msg.methodId) {
           // 用户已切换离开的方法返回的响应：忽略。
           t.busy = false;

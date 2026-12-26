@@ -53,7 +53,7 @@ pub(crate) struct Bound {
     pub(crate) pid: String,
     pub(crate) app: String,
     pub(crate) http_port: u16,
-    /// 本次绑定生成的 Bearer 会话令牌，只保存在插件内存中：
+    /// 本次绑定生成的 256 位会话密钥（令牌），只保存在插件内存中：
     /// 不写入工程文件、不放进进程命令行、不发送给 Webview 页面或日志。
     pub(crate) token: String,
     /// 为 true 表示内置 Agent 由本插件挂载，解绑时会发送 `stop` 释放它。

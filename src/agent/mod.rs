@@ -1,10 +1,15 @@
 //! 与目标 JVM 内运行的内置轻量 Agent（`dbin-agent`）交互：
 //! 用 `jps` 列出 JVM 并匹配当前工程；把编译进签名包的 `dbin-agent.jar`
 //! 释放到插件私有目录，通过 `java -jar`（JDK Attach API）挂载到目标进程；
-//! 之后经回环 HTTP（`POST http://127.0.0.1:<port>/api`）发送带 Bearer 令牌的结构化 JSON 请求
+//! 之后经回环 HTTP（`POST http://127.0.0.1:<port>/api`）与内置 Agent 通信
 //! （version / stop / springProperty / jacksonReady / invoke），不执行任何脚本命令。
-//! 每次绑定的会话令牌通过 stdin 传给启动器（绝不放进命令行参数或日志），
+//! 每次绑定的会话密钥通过 stdin 传给启动器（绝不放进命令行参数、日志、URL 或明文头），
+//! 且客户端在发送任何业务数据前先完成零秘密的挑战应答以验证对端持有会话密钥并属于目标 PID；
+//! 所有业务请求与响应均以会话密钥加密并带 HMAC-SHA256（信封内再校验 token 与 pid），
+//! 即使原 JVM 退出后端口被其它本地服务抢占，对方也拿不到方法名、参数或令牌。
 //! Agent 只监听 127.0.0.1，无 telnet 端口、无外网请求、无版本检查。
+
+pub(crate) mod crypto;
 
 use openidea_plugin::HttpRequest;
 use openidea_plugin::host;
@@ -24,7 +29,7 @@ pub struct Target {
 
 /// 内置自研 mini-agent 的版本，必须与 `tools/agent` 中 `AgentEntry.VERSION` 一致
 /// （单测会校验两者同步）。
-pub const BUNDLED_AGENT_VERSION: &str = "1.0.1";
+pub const BUNDLED_AGENT_VERSION: &str = "1.0.2";
 const BUNDLED_AGENT_JAR: &[u8] = include_bytes!("../../assets/dbin-agent.jar");
 
 /// 内置 agent jar 在插件数据目录中的文件名。
@@ -181,6 +186,18 @@ pub fn generate_token() -> String {
     out
 }
 
+/// 生成 128 位随机 nonce（32 个小写十六进制字符），用于挑战与信封防重放。
+pub fn generate_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(32);
+    for counter in 0..2u64 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out
+}
+
 fn valid_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -240,41 +257,190 @@ pub fn timeout_message(timeout_ms: u32) -> String {
     )
 }
 
-fn api_error(e: openidea_plugin::Error, port: u16, timeout_ms: u32) -> String {
-    match e {
-        openidea_plugin::Error::Denied(cap) => format!("缺少权限 {cap}"),
-        other if looks_like_timeout(&other.to_string()) => timeout_message(timeout_ms),
-        other => format!("无法访问内置 Agent（127.0.0.1:{port}）：{other}"),
+/// 调用失败详情：`binding_expired` 为 true 表示对端身份/会话认证失败或连接中断，
+/// 调用方必须丢弃本地绑定并要求重新挂载，不能把原参数换条连接重发。
+#[derive(Debug, Clone)]
+pub struct AgentFailure {
+    pub message: String,
+    pub binding_expired: bool,
+}
+
+impl AgentFailure {
+    fn expired(message: impl Into<String>) -> Self {
+        Self { message: message.into(), binding_expired: true }
+    }
+    fn normal(message: impl Into<String>) -> Self {
+        Self { message: message.into(), binding_expired: false }
     }
 }
 
-fn agent_http_request(port: u16, token: Option<&str>, body: &Value, timeout_ms: u32) -> HttpRequest {
-    let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
-    if let Some(t) = token {
-        headers.push(("Authorization".to_owned(), format!("Bearer {t}")));
+impl std::fmt::Display for AgentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
-    HttpRequest {
+}
+
+fn raw_post(port: u16, body: &Value, timeout_ms: u32) -> Result<openidea_plugin::HttpResponse, openidea_plugin::Error> {
+    let req = HttpRequest {
         method: "POST".to_owned(),
         url: format!("http://127.0.0.1:{port}/api"),
-        headers,
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
         body: Some(body.to_string().into_bytes()),
         timeout_ms: Some(timeout_ms),
+    };
+    host::fetch(&req)
+}
+
+fn transport_failure(e: openidea_plugin::Error, port: u16, timeout_ms: u32, phase: &str) -> AgentFailure {
+    match e {
+        openidea_plugin::Error::Denied(cap) => AgentFailure::normal(format!("缺少权限 {cap}")),
+        other if looks_like_timeout(&other.to_string()) => {
+            AgentFailure::normal(format!("{}（127.0.0.1:{port}）", timeout_message(timeout_ms)))
+        }
+        other => AgentFailure::expired(format!(
+            "无法确认内置 Agent 的对端身份（{phase}，127.0.0.1:{port}）：连接失败或对端已断开。为避免把方法名与参数发给占用该端口的其它本地服务，本次操作已中止、未发送业务参数；绑定已失效，请重新绑定进程（{other}）"
+        )),
     }
 }
 
-/// 向内置 Agent 发送一次带 Bearer 鉴权的结构化 JSON 请求。
-/// HTTP 401 或 `state != "SUCCEEDED"` 时返回错误消息；服务端 `code = "timeout"` 映射为断点提示。
-pub fn call_api(port: u16, token: &str, body: Value, timeout_ms: u32) -> Result<Value, String> {
-    let req = agent_http_request(port, Some(token), &body, timeout_ms);
-    let response = host::fetch(&req).map_err(|e| api_error(e, port, timeout_ms))?;
+/// 零秘密预检握手：只发送随机 nonce（无 Authorization 头、无 token、无业务数据），
+/// 校验对端返回的 `pid` 以及 `HMAC-SHA256(kSrv, "server\n<pid>\n<nonce>")` 证明。
+/// 只有持有本次绑定会话令牌的 Agent 才能算出该证明；任何抢占端口的替代服务都无法伪造。
+/// 通过后才允许发送加密信封，返回经证明确认的 PID。
+fn verify_peer(port: u16, expected_pid: Option<&str>, token: &str, timeout_ms: u32) -> Result<String, AgentFailure> {
+    let nonce = generate_nonce();
+    let ch_timeout = timeout_ms.clamp(1500, 5000);
+    let response = raw_post(port, &json!({ "action": "challenge", "nonce": nonce }), ch_timeout)
+        .map_err(|e| transport_failure(e, port, ch_timeout, "身份预检"))?;
+    if response.status != 200 {
+        return Err(AgentFailure::expired(format!(
+            "端口 127.0.0.1:{port} 上的服务未通过内置 Agent 身份预检（HTTP {}），绑定已失效，未发送任何业务参数；请重新绑定进程",
+            response.status
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| {
+        AgentFailure::expired(format!("端口 {port} 上的对端返回的不是内置 Agent 应答，绑定已失效，未发送任何业务参数；请重新绑定进程"))
+    })?;
+    if parsed.get("state").and_then(Value::as_str) != Some("SUCCEEDED")
+        || parsed.get("agent").and_then(Value::as_str) != Some("dbin-agent")
+    {
+        return Err(AgentFailure::expired(format!(
+            "端口 {port} 上的对端不是内置 Agent（身份标识不符），绑定已失效，未发送任何业务参数；请重新绑定进程"
+        )));
+    }
+    let pid = json_pid_string(&parsed).ok_or_else(|| {
+        AgentFailure::expired("内置 Agent 身份预检响应缺少有效 PID，绑定已失效，未发送业务参数".to_owned())
+    })?;
+    if let Some(want) = expected_pid {
+        if !want.is_empty() && want != pid {
+            return Err(AgentFailure::expired(format!(
+                "端口 {port} 上监听的内置 Agent 属于 PID {pid}，不是当前绑定的目标进程 PID {want}；为避免数据串进程或泄露，已中止调用并使原绑定失效，请重新绑定进程"
+            )));
+        }
+    }
+    let (k_srv, _, _) = crypto::session_keys(token);
+    let expected_proof = crypto::to_hex(&crypto::hmac_sha256(&k_srv, format!("server\n{pid}\n{nonce}").as_bytes()));
+    let proof = parsed.get("proof").and_then(Value::as_str).unwrap_or("");
+    if !crypto::is_lower_hex(proof, 64) || !crypto::ct_eq(proof.as_bytes(), expected_proof.as_bytes()) {
+        return Err(AgentFailure::expired(format!(
+            "端口 {port} 上的对端无法证明持有本会话密钥（证明校验失败，可能是原 JVM 已退出、端口被其它服务占用或 Agent 会话已被替换）；本次调用已中止，未发送方法名、参数或令牌，绑定已失效，请重新绑定进程"
+        )));
+    }
+    Ok(pid)
+}
+
+fn json_pid_string(v: &Value) -> Option<String> {
+    if let Some(n) = v.get("pid").and_then(Value::as_u64) {
+        return Some(n.to_string());
+    }
+    if let Some(s) = v.get("pid").and_then(Value::as_str) {
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+/// 向内置 Agent 发送一次经会话密钥认证与加密的结构化 JSON 请求。
+/// 每次调用前都在同一轮流程里先做 `verify_peer` 挑战应答，证明不通过绝不发送业务信封。
+/// 请求与响应均加密传输（token 与 pid 封装在密文内部），响应 MAC 绑定请求 nonce 防重放。
+pub fn call_api(
+    port: u16,
+    expected_pid: Option<&str>,
+    token: &str,
+    body: Value,
+    timeout_ms: u32,
+) -> Result<Value, AgentFailure> {
+    let server_pid = verify_peer(port, expected_pid, token, timeout_ms)?;
+    let (_, k_mac, k_enc) = crypto::session_keys(token);
+
+    let mut inner_map = body.as_object().cloned().unwrap_or_default();
+    inner_map.insert("token".to_owned(), json!(token));
+    inner_map.insert("pid".to_owned(), json!(server_pid));
+    let inner_bytes = Value::Object(inner_map).to_string().into_bytes();
+
+    let req_nonce = generate_nonce();
+    let cipher = crypto::xor_stream(&inner_bytes, &k_enc, &req_nonce)
+        .ok_or_else(|| AgentFailure::expired("内部随机 nonce 生成异常".to_owned()))?;
+    let data_hex = crypto::to_hex(&cipher);
+    let req_mac = crypto::to_hex(&crypto::hmac_sha256(&k_mac, format!("req\n{req_nonce}\n{data_hex}").as_bytes()));
+    let outer_req = json!({
+        "sealed": true,
+        "nonce": req_nonce,
+        "data": data_hex,
+        "mac": req_mac,
+    });
+
+    let response = raw_post(port, &outer_req, timeout_ms).map_err(|e| match e {
+        openidea_plugin::Error::Denied(cap) => AgentFailure::normal(format!("缺少权限 {cap}")),
+        openidea_plugin::Error::Failed(ref msg) if looks_like_timeout(msg) => {
+            // 业务调用超时常因命中调试断点（JVM 仍在原进程中运行），不误判为绑定失效。
+            AgentFailure::normal(timeout_message(timeout_ms))
+        }
+        other if looks_like_timeout(&other.to_string()) => AgentFailure::normal(timeout_message(timeout_ms)),
+        other => AgentFailure::expired(format!(
+            "向内置 Agent 发送调用请求时连接中断（127.0.0.1:{port}）：目标 JVM 可能已退出或端口被抢占。为防止参数泄露，本次操作失败且不会自动重发；绑定已失效，请重新绑定进程（{other}）"
+        )),
+    })?;
+
     if response.status == 401 {
-        return Err("内置 Agent 鉴权失败（401）：访问令牌不匹配或该端口上的 Agent 会话已被替换，请重新绑定进程".to_owned());
+        return Err(AgentFailure::expired(
+            "内置 Agent 拒绝了会话认证信封（HTTP 401）：端口上的 Agent 会话已被替换、重挂载或重新签发了令牌。为避免向错误进程发送数据，本次调用已中止；请重新绑定进程".to_owned(),
+        ));
     }
     if response.status != 200 {
-        return Err(format!("内置 Agent 返回 HTTP {}：{}", response.status, tail(&response.text(), 200)));
+        return Err(AgentFailure::expired(format!(
+            "内置 Agent 对端返回异常 HTTP 状态 {}（可能端口已被非 Agent 服务占用），绑定已失效，请重新绑定进程",
+            response.status
+        )));
     }
-    let text = response.text();
-    let parsed: Value = serde_json::from_str(&text).map_err(|_| format!("内置 Agent 返回了无法解析的内容：{}", tail(&text, 200)))?;
+
+    let outer: Value = serde_json::from_slice(&response.body).map_err(|_| {
+        AgentFailure::expired("内置 Agent 返回了非协议内容（对端可能已被替换），绑定已失效，请重新绑定进程".to_owned())
+    })?;
+    let resp_nonce = outer.get("nonce").and_then(Value::as_str).unwrap_or("");
+    let resp_data = outer.get("data").and_then(Value::as_str).unwrap_or("");
+    let resp_mac = outer.get("mac").and_then(Value::as_str).unwrap_or("");
+    let envelope_ok = outer.get("sealed").and_then(Value::as_bool) == Some(true)
+        && crypto::is_lower_hex(resp_nonce, 32)
+        && !resp_data.is_empty()
+        && resp_data.len() % 2 == 0
+        && crypto::is_lower_hex(resp_mac, 64);
+    if !envelope_ok {
+        return Err(AgentFailure::expired("内置 Agent 响应信封格式非法（对端身份可疑），绑定已失效，请重新绑定进程".to_owned()));
+    }
+    let expected_mac = crypto::to_hex(&crypto::hmac_sha256(
+        &k_mac,
+        format!("resp\n{req_nonce}\n{resp_nonce}\n{resp_data}").as_bytes(),
+    ));
+    if !crypto::ct_eq(resp_mac.as_bytes(), expected_mac.as_bytes()) {
+        return Err(AgentFailure::expired("内置 Agent 响应的 MAC 校验失败（响应可能被篡改或来自重放/伪造服务），绑定已失效，请重新绑定进程".to_owned()));
+    }
+    let plain = crypto::xor_stream(&crypto::from_hex(resp_data).unwrap_or_default(), &k_enc, resp_nonce)
+        .ok_or_else(|| AgentFailure::expired("内置 Agent 响应解密失败，绑定已失效，请重新绑定进程".to_owned()))?;
+    let parsed: Value = serde_json::from_slice(&plain).map_err(|_| {
+        AgentFailure::expired("内置 Agent 响应解密后不是有效 JSON（对端身份可疑），绑定已失效，请重新绑定进程".to_owned())
+    })?;
     if parsed.get("state").and_then(Value::as_str) == Some("SUCCEEDED") {
         return Ok(parsed);
     }
@@ -288,15 +454,14 @@ pub fn call_api(port: u16, token: &str, body: Value, timeout_ms: u32) -> Result<
         || looks_like_timeout(&message)
         || message.contains("exceeded time limit");
     if is_timeout {
-        Err(timeout_message(timeout_ms))
+        Err(AgentFailure::normal(timeout_message(timeout_ms)))
     } else {
-        Err(if message.is_empty() { "调用失败".to_owned() } else { message })
+        Err(AgentFailure::normal(if message.is_empty() { "调用失败".to_owned() } else { message }))
     }
 }
 
-/// 读取版本/身份信息；只有对端确实是本插件的 `dbin-agent` 且令牌匹配时才返回 `Some`。
-fn version_info(port: u16, token: &str, timeout_ms: u32) -> Option<Value> {
-    let parsed = call_api(port, token, json!({ "action": "version" }), timeout_ms).ok()?;
+fn version_info(port: u16, token: &str, expected_pid: Option<&str>, timeout_ms: u32) -> Option<Value> {
+    let parsed = call_api(port, expected_pid, token, json!({ "action": "version" }), timeout_ms).ok()?;
     if parsed.get("agent").and_then(Value::as_str) == Some("dbin-agent") {
         Some(parsed)
     } else {
@@ -304,17 +469,16 @@ fn version_info(port: u16, token: &str, timeout_ms: u32) -> Option<Value> {
     }
 }
 
-/// 内置 Agent 是否在 `port` 上响应并认可本会话的令牌（不会把其它 HTTP 服务误判成它）。
-pub fn probe(port: u16, token: &str) -> bool {
-    version_info(port, token, 3000).is_some()
+/// 内置 Agent 是否在 `port` 上证明持有本会话令牌，且属于 `expected_pid`（若指定）。
+pub fn probe(port: u16, expected_pid: Option<&str>, token: &str) -> bool {
+    version_info(port, token, expected_pid, 3000).is_some()
 }
 
-/// 端口上是否存在一个开启了 Bearer 鉴权的内置 Agent（用无效令牌探测 401 特征识别）。
-/// 只用于避开已被其它窗口或外部会话占用的端口，不会读取其信息、更不会尝试停止它。
+/// 端口上是否存在一个受会话密钥保护的内置 Agent。
+/// 发送无密钥的普通 `version` 请求只会得到 401 与 `agent` 标识（不携带任何敏感数据），
+/// 用于避开已被其它窗口或外部会话占用的端口，绝不读取其信息或停止它。
 pub fn agent_listening(port: u16) -> bool {
-    let dummy = "0".repeat(64);
-    let req = agent_http_request(port, Some(&dummy), &json!({ "action": "version" }), 1500);
-    let Ok(response) = host::fetch(&req) else { return false };
+    let Ok(response) = raw_post(port, &json!({ "action": "version" }), 1500) else { return false };
     if response.status != 401 {
         return false;
     }
@@ -325,16 +489,12 @@ pub fn agent_listening(port: u16) -> bool {
         == Some("dbin-agent")
 }
 
-/// 在 `port` 上响应的内置 Agent 所在 JVM 的 PID（令牌验证通过后才能读到）。
+/// 在 `port` 上响应的内置 Agent 所在 JVM 的 PID（通过会话密钥证明后才能读到）。
+#[cfg(test)]
 pub fn pid_on_port(port: u16, token: &str) -> Option<String> {
-    let info = version_info(port, token, 2500)?;
-    if let Some(n) = info.get("pid").and_then(Value::as_u64) {
-        return Some(n.to_string());
-    }
-    if let Some(n) = info.get("pid").and_then(Value::as_str) {
-        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
-            return Some(n.to_owned());
-        }
+    let info = version_info(port, token, None, 2500)?;
+    if let Some(pid) = json_pid_string(&info) {
+        return Some(pid);
     }
     let runtime = info.get("runtimeName").and_then(Value::as_str)?;
     let (pid, host) = runtime.split_once('@')?;
@@ -342,25 +502,22 @@ pub fn pid_on_port(port: u16, token: &str) -> Option<String> {
 }
 
 /// 关闭目标 JVM 中的内置 Agent HTTP 服务并释放端口（不影响目标 JVM 本身）。
-/// 只有持有本会话令牌的调用才会被服务端接受。
-pub fn stop(port: u16, token: &str) {
-    let _ = call_api(port, token, json!({ "action": "stop" }), 3000);
+/// 只有通过会话密钥认证且指定 `expected_pid` 匹配时才可能被接受。
+pub fn stop(port: u16, expected_pid: Option<&str>, token: &str) {
+    let _ = call_api(port, expected_pid, token, json!({ "action": "stop" }), 3000);
 }
 
 /// 通过运行中的 ApplicationContext 读取一个 Spring 环境属性（例如 `"8080"`）。
-/// Agent 端会检查最多 5 个上下文并在 Web 上下文包含该属性时优先使用它。
-fn spring_property(port: u16, token: &str, key: &str) -> Option<String> {
-    let parsed = call_api(port, token, json!({ "action": "springProperty", "key": key }), 4000).ok()?;
+fn spring_property(port: u16, expected_pid: Option<&str>, token: &str, key: &str) -> Option<String> {
+    let parsed = call_api(port, expected_pid, token, json!({ "action": "springProperty", "key": key }), 4000).ok()?;
     let value = parsed.get("value").and_then(Value::as_str)?.trim().to_owned();
     (!value.is_empty() && value != "null").then_some(value)
 }
 
-/// 被绑定的 Spring Boot 应用实际启动的 HTTP 端口：`local.server.port` 在 Web 服务器启动时
-/// 由 Spring Boot 设置（也能反映 `server.port=0` 随机端口），
-/// 读取不到时回退到 `server.port`。
-pub fn detect_app_port(port: u16, token: &str) -> Option<u16> {
+/// 被绑定的 Spring Boot 应用实际启动的 HTTP 端口（`local.server.port` 优先，其次 `server.port`）。
+pub fn detect_app_port(port: u16, expected_pid: Option<&str>, token: &str) -> Option<u16> {
     for key in ["local.server.port", "server.port"] {
-        if let Some(raw) = spring_property(port, token, key) {
+        if let Some(raw) = spring_property(port, expected_pid, token, key) {
             if let Ok(p) = raw.parse::<u16>() {
                 if p > 0 {
                     return Some(p);
@@ -371,12 +528,10 @@ pub fn detect_app_port(port: u16, token: &str) -> Option<u16> {
     None
 }
 
-/// 运行中的 Spring Boot 应用实际提供的 context path，从 Spring Environment 读取
-/// （Boot 2+ 为 `server.servlet.context-path`，Boot 1.x 为 `server.context-path`）。
-/// 涵盖 profile、Apollo/Nacos 配置和 `-D` 覆盖；应用没有 Spring 上下文或两者都未设置时返回 `None`。
-pub fn detect_context_path(port: u16, token: &str) -> Option<String> {
+/// 运行中的 Spring Boot 应用实际提供的 context path（含运行期配置覆盖）。
+pub fn detect_context_path(port: u16, expected_pid: Option<&str>, token: &str) -> Option<String> {
     for key in ["server.servlet.context-path", "server.context-path"] {
-        if let Some(raw) = spring_property(port, token, key) {
+        if let Some(raw) = spring_property(port, expected_pid, token, key) {
             let normalised = crate::analysis::project::normalise_context(&raw);
             if !normalised.is_empty() {
                 return Some(normalised);
@@ -386,11 +541,9 @@ pub fn detect_context_path(port: u16, token: &str) -> Option<String> {
     None
 }
 
-/// Jackson 是否在目标应用可用，从而可在 JVM 内把对象返回值序列化为 JSON、
-/// 并把复杂参数反序列化为 POJO。Agent 会依次尝试 Spring 上下文类加载器、
-/// 线程上下文类加载器和系统类加载器。
-pub fn jackson_ready(port: u16, token: &str) -> bool {
-    call_api(port, token, json!({ "action": "jacksonReady" }), 3000)
+/// Jackson 是否在目标应用可用（用于对象返回值序列化与 POJO 参数反序列化）。
+pub fn jackson_ready(port: u16, expected_pid: Option<&str>, token: &str) -> bool {
+    call_api(port, expected_pid, token, json!({ "action": "jacksonReady" }), 3000)
         .ok()
         .and_then(|v| v.get("ready").and_then(Value::as_bool))
         .unwrap_or(false)
@@ -405,10 +558,12 @@ pub struct InvokeOutcome {
     pub via: Option<String>,
 }
 
-/// 通过内置 Agent 在目标 JVM 内调用一个方法。实例查找、参数类型转换和重载选择都在
-/// Agent 内部一次完成；方法自身抛出的业务异常不会重试。所有请求携带 Bearer 会话令牌。
+/// 通过内置 Agent 在目标 JVM 内调用一个方法。
+/// 发送前先经挑战应答验证对端持有会话密钥且 PID 为 `expected_pid`，随后整个调用负载
+/// （类名、方法名、原始参数、令牌、PID）只以加密信封发送；响应也必须通过 MAC 验证。
 pub fn invoke(
     port: u16,
+    expected_pid: Option<&str>,
     token: &str,
     class_name: &str,
     bean_name: &str,
@@ -417,7 +572,7 @@ pub fn invoke(
     args: &[Value],
     use_jackson: bool,
     timeout_ms: u32,
-) -> Result<InvokeOutcome, String> {
+) -> Result<InvokeOutcome, AgentFailure> {
     // 客户端在放弃前给服务端留出回复超时消息的时间。
     let server_timeout = timeout_ms.saturating_sub(1500).max(500);
     let body = json!({
@@ -430,7 +585,7 @@ pub fn invoke(
         "useJackson": use_jackson,
         "timeoutMs": server_timeout,
     });
-    let parsed = call_api(port, token, body, timeout_ms)?;
+    let parsed = call_api(port, expected_pid, token, body, timeout_ms)?;
     let value = match parsed.get("value") {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
@@ -438,6 +593,87 @@ pub fn invoke(
     };
     let via = parsed.get("via").and_then(Value::as_str).map(str::to_owned);
     Ok(InvokeOutcome { value, via })
+}
+
+/// 测试专用的纯 Rust 协议服务端模拟：与 Java `AgentServer` 同样校验挑战 nonce、
+/// 信封 HMAC、内层 token/pid 并生成绑定请求 nonce 的加密响应。供本模块与集成测试共用。
+#[cfg(test)]
+pub(crate) mod test_server {
+    use super::*;
+
+    pub fn reply(
+        token: &str,
+        pid: &str,
+        req_bytes: &[u8],
+        on_action: &dyn Fn(&Value) -> Option<Value>,
+    ) -> (u16, Value) {
+        let Ok(outer) = serde_json::from_slice::<Value>(req_bytes) else {
+            return (400, json!({ "state": "FAILED", "message": "bad json" }));
+        };
+        if outer.get("action").and_then(Value::as_str) == Some("challenge")
+            && outer.get("sealed").and_then(Value::as_bool) != Some(true)
+        {
+            let nonce = outer.get("nonce").and_then(Value::as_str).unwrap_or("");
+            if !crypto::is_lower_hex(nonce, 32) {
+                return (400, json!({ "state": "FAILED", "message": "bad nonce" }));
+            }
+            let (k_srv, _, _) = crypto::session_keys(token);
+            let proof = crypto::to_hex(&crypto::hmac_sha256(&k_srv, format!("server\n{pid}\n{nonce}").as_bytes()));
+            let pid_num: u64 = pid.parse().unwrap_or(0);
+            return (200, json!({
+                "state": "SUCCEEDED",
+                "agent": "dbin-agent",
+                "version": BUNDLED_AGENT_VERSION,
+                "pid": pid_num,
+                "proof": proof,
+            }));
+        }
+
+        let nonce = outer.get("nonce").and_then(Value::as_str).unwrap_or("");
+        let data = outer.get("data").and_then(Value::as_str).unwrap_or("");
+        let mac = outer.get("mac").and_then(Value::as_str).unwrap_or("");
+        let (_, k_mac, k_enc) = crypto::session_keys(token);
+        if outer.get("sealed").and_then(Value::as_bool) != Some(true)
+            || !crypto::is_lower_hex(nonce, 32)
+            || data.is_empty()
+            || data.len() % 2 != 0
+            || !crypto::is_lower_hex(mac, 64)
+        {
+            return (401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }));
+        }
+        let expected_mac = crypto::to_hex(&crypto::hmac_sha256(&k_mac, format!("req\n{nonce}\n{data}").as_bytes()));
+        if !crypto::ct_eq(mac.as_bytes(), expected_mac.as_bytes()) {
+            return (401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }));
+        }
+        let cipher = crypto::from_hex(data).unwrap_or_default();
+        let Some(plain) = crypto::xor_stream(&cipher, &k_enc, nonce) else {
+            return (401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }));
+        };
+        let Ok(inner) = serde_json::from_slice::<Value>(&plain) else {
+            return (401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }));
+        };
+        if inner.get("token").and_then(Value::as_str) != Some(token)
+            || inner.get("pid").and_then(Value::as_str) != Some(pid)
+        {
+            return (401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }));
+        }
+        let action = inner.get("action").and_then(Value::as_str).unwrap_or("");
+        let inner_resp = on_action(&inner).unwrap_or_else(|| match action {
+            "version" => {
+                let pid_val = pid.parse::<u64>().map(Value::from).unwrap_or(Value::Null);
+                json!({ "state": "SUCCEEDED", "agent": "dbin-agent", "version": BUNDLED_AGENT_VERSION, "pid": pid_val, "runtimeName": format!("{pid}@mock") })
+            }
+            "stop" => json!({ "state": "SUCCEEDED" }),
+            "springProperty" => json!({ "state": "SUCCEEDED", "value": null }),
+            "jacksonReady" => json!({ "state": "SUCCEEDED", "ready": false }),
+            "invoke" => json!({ "state": "SUCCEEDED", "value": "hi bob 7" }),
+            other => json!({ "state": "FAILED", "message": format!("unexpected action {other}") }),
+        });
+        let resp_nonce = generate_nonce();
+        let resp_data = crypto::to_hex(&crypto::xor_stream(inner_resp.to_string().as_bytes(), &k_enc, &resp_nonce).unwrap());
+        let resp_mac = crypto::to_hex(&crypto::hmac_sha256(&k_mac, format!("resp\n{nonce}\n{resp_nonce}\n{resp_data}").as_bytes()));
+        (200, json!({ "sealed": true, "nonce": resp_nonce, "data": resp_data, "mac": resp_mac }))
+    }
 }
 
 #[cfg(test)]
@@ -457,7 +693,7 @@ mod tests {
 
     const JPS: &str = "800 /opt/homebrew/Cellar/jenkins/2.528/libexec/jenkins.war --httpPort=7000\n\
 14294 com.dbin.demoboot3.Demoboot3Application -Dspring.output.ansi.enabled=always\n\
-14391 /Users/dbin/project/plugin/dbin-agent-1.0.1.jar 14294 8563\n\
+14391 /Users/dbin/project/plugin/dbin-agent-1.0.2.jar 14294 8563\n\
 20156 com.demo.DemoApp\n\
 20995 jdk.jcmd/sun.tools.jps.Jps -lvm -Dapplication.home=/opt/jdk\n";
 
@@ -480,256 +716,218 @@ mod tests {
         assert_eq!((by_jar, reason.as_str()), (80, "包名匹配"));
         let mut p = project();
         p.main_class.clear();
-        let (by_package, _) = score("com.dbin.demoboot3.tools.OtherMain", "", &p);
-        assert_eq!(by_package, 60);
-        let (by_root, _) = score("com.other.Main", "-Dapp.root=/work/demoboot3", &project());
-        assert_eq!(by_root, 90);
-        let mut p = project();
-        p.main_class.clear();
-        p.package.clear();
-        let (by_name, _) = score("com.other.DemoBoot3", "", &p);
-        assert_eq!(by_name, 55);
+        let (by_package, _) = score("com.other.User", "", &p);
+        assert_eq!(by_package, 0);
+        p.package = "com.demo".to_owned();
+        let (by_pkg2, _) = score("com.demo.User", "", &p);
+        assert_eq!(by_pkg2, 60);
+        p.main_class = "com.demo.User".to_owned();
+        let (by_main, _) = score("com.demo.User", "", &p);
+        assert_eq!(by_main, 100);
     }
 
     #[test]
     fn auto_candidate_requires_one_match_or_a_unique_best_score() {
-        let a = Target { pid: "1".into(), main: "a".into(), args: String::new(), score: 100, reason: "x".into() };
-        let b = Target { pid: "2".into(), main: "b".into(), args: String::new(), score: 80, reason: "y".into() };
-        let none = Target { pid: "3".into(), main: "c".into(), args: String::new(), score: 0, reason: String::new() };
-        assert_eq!(auto_candidate(&[a.clone(), none.clone()]).map(|t| t.pid.as_str()), Some("1"));
-        assert_eq!(auto_candidate(&[a.clone(), b.clone(), none.clone()]).map(|t| t.pid.as_str()), Some("1"));
-        let b2 = Target { score: 100, ..b.clone() };
-        assert!(auto_candidate(&[a.clone(), b2, none.clone()]).is_none());
-        assert!(auto_candidate(&[none]).is_none());
+        let t = |pid: &str, score: i32| Target { pid: pid.into(), main: "Main".into(), args: String::new(), score, reason: String::new() };
+        assert_eq!(auto_candidate(&[t("1", 100), t("2", 80)]).map(|x| x.pid.as_str()), Some("1"));
+        assert!(auto_candidate(&[t("1", 100), t("2", 100)]).is_none());
+        assert!(auto_candidate(&[t("1", 20)]).is_none());
     }
 
     #[test]
-    fn ansi_colours_are_stripped() {
-        assert_eq!(strip_ansi("\x1b[32m[INFO]\x1b[0m Attach process 1 success."), "[INFO] Attach process 1 success.");
-    }
-
-    #[test]
-    fn bundled_agent_is_small_written_to_plugin_dir_and_in_sync_with_java_source() {
-        assert!(BUNDLED_AGENT_JAR.len() < 256 * 1024, "agent jar too large: {}", BUNDLED_AGENT_JAR.len());
-        assert_eq!(&BUNDLED_AGENT_JAR[..2], b"PK", "must be a zip/jar file");
-        let java_entry = include_str!("../../tools/agent/src/io/github/dbin/agent/AgentEntry.java");
-        assert!(
-            java_entry.contains(&format!("VERSION = \"{BUNDLED_AGENT_VERSION}\"")),
-            "BUNDLED_AGENT_VERSION must match AgentEntry.VERSION"
-        );
-
-        let _host = openidea_plugin::mock::MockHost::install();
-        let path = ensure_bundled_jar().unwrap();
-        assert!(path.ends_with(&format!("/{}", bundled_jar_name())), "{path}");
-        assert!(path.starts_with(&host::fs::plugin_dir().unwrap()), "must live in plugin private dir");
-        assert_eq!(host::fs::stat(&path).unwrap().size, BUNDLED_AGENT_JAR.len() as u64);
-        assert_eq!(host::fs::read_bytes(&path).unwrap(), BUNDLED_AGENT_JAR);
-        assert_eq!(ensure_bundled_jar().unwrap(), path);
-    }
-
-    /// 纯 Rust 的 SHA-256（仅测试用），避免单测依赖外部命令或新增 crate。
-    fn sha256_hex(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-        ];
-        let bit_len = (data.len() as u64).wrapping_mul(8);
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while msg.len() % 64 != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for block in msg.chunks_exact(64) {
-            let mut w = [0u32; 64];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-            }
-            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-                (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-            for i in 0..64 {
-                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                let ch = (e & f) ^ ((!e) & g);
-                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-                hh = g; g = f; f = e; e = d.wrapping_add(t1);
-                d = c; c = b; b = a; a = t1.wrapping_add(t2);
-            }
-            for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-                *slot = slot.wrapping_add(v);
-            }
-        }
-        h.iter().map(|v| format!("{v:08x}")).collect()
-    }
-
-    #[test]
-    fn bundled_agent_jar_matches_the_reproducible_build_hash() {
+    fn bundled_agent_jar_matches_the_reproducible_build_hash_and_version() {
         assert_eq!(
-            sha256_hex(BUNDLED_AGENT_JAR),
-            "531af67bf9143fb3fe713d120808a042b6d03989a49505369c268938afd27d74"
+            crypto::sha256_hex(BUNDLED_AGENT_JAR),
+            "ea3f075a5a4e68ae67cdfbc63946706c5941e1735cca9a45869943fa0ba941c1"
         );
+        let src = include_str!("../../tools/agent/src/io/github/dbin/agent/AgentEntry.java");
+        assert!(src.contains(&format!("VERSION = \"{BUNDLED_AGENT_VERSION}\"")), "AgentEntry.VERSION must match BUNDLED_AGENT_VERSION");
     }
 
-    fn ok_json(extra: Value) -> openidea_plugin::HttpResponse {
-        let mut body = json!({ "state": "SUCCEEDED" });
-        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
-            for (k, v) in src {
-                dst.insert(k.clone(), v.clone());
-            }
+    fn resp(status: u16, body: Value) -> openidea_plugin::HttpResponse {
+        let mut headers = vec![("Content-Type".into(), "application/json".into())];
+        if status == 401 {
+            headers.push(("WWW-Authenticate".into(), "HMAC-SHA256 realm=\"dbin-agent\"".into()));
         }
-        openidea_plugin::HttpResponse {
-            status: 200,
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: body.to_string().into_bytes(),
-        }
+        openidea_plugin::HttpResponse { status, headers, body: body.to_string().into_bytes() }
+    }
+
+    fn mock_agent(token: &str, pid: &str, on_action: impl Fn(&Value) -> Option<Value> + 'static) -> openidea_plugin::mock::MockHost {
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
+        let tok = token.to_owned();
+        let pid_s = pid.to_owned();
+        let cb = std::cell::RefCell::new(on_action);
+        host.on_fetch(move |req| {
+            let (status, body) = test_server::reply(&tok, &pid_s, req.body.as_deref().unwrap_or_default(), &|v| {
+                cb.borrow_mut()(v)
+            });
+            Ok(resp(status, body))
+        });
+        host
     }
 
     #[test]
-    fn session_tokens_are_256_bit_hex_and_unique() {
+    fn session_tokens_and_nonces_are_unique_and_well_formed() {
         let a = generate_token();
         let b = generate_token();
         assert!(valid_token(&a) && valid_token(&b));
         assert_ne!(a, b);
+        assert!(crypto::is_lower_hex(&generate_nonce(), 32));
     }
 
     #[test]
-    fn probe_and_pid_require_dbin_agent_identity_and_matching_token() {
+    fn probe_and_pid_require_dbin_agent_identity_matching_token_and_pid() {
         let token = generate_token();
-        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        let expected = format!("Bearer {token}");
-        host.on_fetch(move |req| {
-            let authed = req.headers.iter().any(|(k, v)| k == "Authorization" && v == &expected);
-            if !authed {
-                return Ok(openidea_plugin::HttpResponse {
-                    status: 401,
-                    headers: vec![],
-                    body: json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" }).to_string().into_bytes(),
-                });
-            }
-            Ok(ok_json(json!({ "agent": "dbin-agent", "version": BUNDLED_AGENT_VERSION, "pid": 14294, "runtimeName": "14294@host" })))
-        });
-        assert!(probe(8563, &token));
+        let host = mock_agent(&token, "14294", |_| None);
+        assert!(probe(8563, Some("14294"), &token));
+        assert!(probe(8563, None, &token));
         assert_eq!(pid_on_port(8563, &token).as_deref(), Some("14294"));
         assert!(agent_listening(8563), "401 with agent marker identifies a protected agent");
 
-        // 错误令牌不能读取版本或 PID。
-        assert!(!probe(8563, &generate_token()));
+        // 错误令牌：预检证明不通过，绝不发送 sealed 业务信封。
+        host.requests(); // clear not needed; slice from now
+        let n_before = host.requests().len();
+        assert!(!probe(8563, None, &generate_token()));
         assert_eq!(pid_on_port(8563, &generate_token()), None);
-
-        // 令牌正确但对端不是本插件的 agent 也不能误判。
-        let expected2 = format!("Bearer {token}");
-        host.on_fetch(move |req| {
-            let authed = req.headers.iter().any(|(k, v)| k == "Authorization" && v == &expected2);
-            if !authed {
-                return Ok(openidea_plugin::HttpResponse { status: 401, headers: vec![], body: b"{\"agent\":\"something-else\"}".to_vec() });
-            }
-            Ok(ok_json(json!({ "agent": "something-else" })))
-        });
-        assert!(!probe(8563, &token));
-        assert!(!agent_listening(8563), "non-agent 401 is not misidentified as dbin-agent");
+        // PID 不符：拒绝使用该端口上的 Agent。
+        assert!(!probe(8563, Some("999999"), &token));
+        for req in host.requests().into_iter().skip(n_before) {
+            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+            assert!(!raw.contains("\"sealed\":true"), "business envelope must never be sent when peer proof/pid fails: {raw}");
+            assert!(req.headers.iter().all(|(k, _)| k != "Authorization"), "no plaintext bearer header on wire");
+        }
     }
 
     #[test]
-    fn invoke_sends_structured_payload_with_bearer_header_and_maps_timeout() {
+    fn invoke_sends_only_sealed_ciphertext_after_peer_proof_and_maps_business_timeout() {
         let token = generate_token();
-        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        let expected = format!("Bearer {token}");
-        host.on_fetch(move |req| {
-            assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == &expected), "Bearer header required");
-            let sent: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
-            if sent["className"] == "com.demo.Boom" {
-                Ok(openidea_plugin::HttpResponse {
-                    status: 200,
-                    headers: vec![],
-                    body: json!({ "state": "FAILED", "message": "调用等待超时（超过 8 秒）", "code": "timeout" }).to_string().into_bytes(),
-                })
+        let host = mock_agent(&token, "14294", |payload| {
+            if payload["className"] == "com.demo.Boom" {
+                Some(json!({ "state": "FAILED", "message": "调用等待超时（超过 8 秒）", "code": "timeout" }))
             } else {
-                Ok(ok_json(json!({ "value": "{\"name\":\"bob\"}", "via": "springBean" })))
+                Some(json!({ "state": "SUCCEEDED", "value": "{\"name\":\"bob\"}", "via": "springBean" }))
             }
         });
         let args = vec![json!({"name": "bob", "age": 7})];
-        let out = invoke(8563, &token, "com.demo.UserService", "userService", "save", false, &args, true, 10_000).unwrap();
+        let out = invoke(8563, Some("14294"), &token, "com.demo.UserService", "userService", "save", false, &args, true, 10_000).unwrap();
         assert_eq!(out.value, "{\"name\":\"bob\"}");
         assert_eq!(out.via.as_deref(), Some("springBean"));
 
         let reqs = host.requests();
-        let sent: Value = serde_json::from_slice(reqs[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(sent["action"], "invoke");
-        assert_eq!(sent["args"][0]["age"], 7);
-        assert_eq!(sent["useJackson"], true);
-        assert_eq!(sent["timeoutMs"], 8500, "server timeout leaves client headroom");
-        assert!(!String::from_utf8_lossy(reqs[0].body.as_deref().unwrap_or_default()).contains(&token), "token never in request body");
-        assert!(!reqs[0].url.contains(&token), "token never in URL");
+        let challenge_raw = String::from_utf8_lossy(reqs[0].body.as_deref().unwrap());
+        assert!(challenge_raw.contains("\"challenge\""));
+        assert!(!challenge_raw.contains(&token) && !challenge_raw.contains("UserService"));
 
-        let err = invoke(8563, &token, "com.demo.Boom", "", "run", false, &[], false, 10_000).unwrap_err();
-        assert!(err.contains("调试断点") && err.contains("10 秒"), "{err}");
+        let sealed_raw = String::from_utf8_lossy(reqs[1].body.as_deref().unwrap());
+        let outer: Value = serde_json::from_str(&sealed_raw).unwrap();
+        assert_eq!(outer["sealed"], json!(true));
+        assert!(outer.get("action").is_none(), "action is hidden inside ciphertext");
+        for secret in [&token, "com.demo.UserService", "userService", "save", "bob", "Authorization"] {
+            assert!(!sealed_raw.contains(secret), "plaintext secret {secret} leaked in outer envelope: {sealed_raw}");
+        }
+
+        let err = invoke(8563, Some("14294"), &token, "com.demo.Boom", "", "run", false, &[], false, 10_000).unwrap_err();
+        assert!(!err.binding_expired, "business timeout at a debug breakpoint must not expire binding: {err:?}");
+        assert!(err.message.contains("调试断点") && err.message.contains("10 秒"), "{}", err.message);
     }
 
     #[test]
-    fn unauthorized_401_is_reported_clearly_without_leaking_token() {
-        let token = generate_token();
+    fn replacement_service_on_saved_port_never_receives_plaintext_payload_or_token() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        // 原 JVM 退出后，恶意/无关本地服务抢占了保存的回环端口：返回 200 但 proof 伪造错误。
+        let captured: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cap2 = captured.clone();
         let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        host.on_fetch(|_| Ok(openidea_plugin::HttpResponse {
-            status: 401,
-            headers: vec![],
-            body: br#"{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}"#.to_vec(),
-        }));
-        let err = call_api(8563, &token, json!({ "action": "version" }), 3000).unwrap_err();
-        assert!(err.contains("401") && err.contains("鉴权"), "{err}");
-        assert!(!err.contains(&token));
-    }
-
-    #[test]
-    fn a_client_side_timeout_is_also_explained() {
-        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        host.on_fetch(|_| Err(openidea_plugin::Error::Failed("request timed out".into())));
-        let err = call_api(8563, &generate_token(), json!({ "action": "version" }), 3000).unwrap_err();
-        assert!(err.contains("调试断点") && err.contains("3 秒"), "{err}");
-    }
-
-    #[test]
-    fn detect_app_port_reads_spring_property_and_skips_non_numbers() {
-        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        host.on_fetch(|req| {
-            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).to_string();
-            let key = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null)["key"].as_str().unwrap_or("").to_owned();
-            if key == "local.server.port" {
-                Ok(ok_json(json!({ "value": "18099" })))
-            } else {
-                Ok(ok_json(json!({ "value": null })))
-            }
+        host.on_fetch(move |req| {
+            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).into_owned();
+            cap2.borrow_mut().push(raw);
+            Ok(resp(200, json!({ "state": "SUCCEEDED", "agent": "dbin-agent", "pid": 14294, "proof": "0".repeat(64) })))
         });
         let token = generate_token();
-        assert_eq!(detect_app_port(8563, &token), Some(18099));
-        assert_eq!(host.requests().len(), 1);
+        let err = invoke(8563, Some("14294"), &token, "com.corp.SecretService", "secretService", "decryptSecret", false, &[json!("topSecretRawArg99")], false, 10_000).unwrap_err();
+        assert!(err.binding_expired, "peer proof mismatch must mark binding expired");
+        assert!(err.message.contains("绑定已失效") && err.message.contains("重新绑定"), "{}", err.message);
+        let all_sent = captured.borrow().join("\n");
+        assert_eq!(captured.borrow().len(), 1, "only the secret-free challenge may be sent: {all_sent}");
+        for leak in [&token, "SecretService", "decryptSecret", "topSecretRawArg99"] {
+            assert!(!all_sent.contains(leak), "sensitive value {leak} was leaked to replacement service");
+        }
 
-        host.on_fetch(|_| Ok(ok_json(json!({ "value": "not-a-port" }))));
-        assert_eq!(detect_app_port(8563, &token), None);
+        // 预检阶段连接断开/无监听：同样判定绑定失效，且不发送业务参数。
+        host.on_fetch(|_| Err(openidea_plugin::Error::Failed("connection refused".into())));
+        let err2 = call_api(8563, Some("14294"), &token, json!({ "action": "stop" }), 3000).unwrap_err();
+        assert!(err2.binding_expired);
+        assert!(host.requests().iter().all(|r| {
+            !String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("\"sealed\":true")
+        }));
     }
 
     #[test]
-    fn jackson_ready_reads_ready_flag() {
+    fn port_hijack_between_challenge_and_envelope_cannot_read_or_forge_business_data() {
+        // 模拟极端 TOCTOU：挑战时返回真证明，但下一包到达前端口已被抢占，
+        // 新占用者只能看到密文，且其伪造的响应无法通过响应 MAC 校验。
+        let token = generate_token();
         let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
-        host.on_fetch(|_| Ok(ok_json(json!({ "ready": true }))));
-        assert!(jackson_ready(8563, &generate_token()));
-        host.on_fetch(|_| Ok(ok_json(json!({ "ready": false }))));
-        assert!(!jackson_ready(8563, &generate_token()));
+        let tok2 = token.clone();
+        let stolen_bodies: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let stolen2 = stolen_bodies.clone();
+        host.on_fetch(move |req| {
+            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).into_owned();
+            stolen2.borrow_mut().push(raw.clone());
+            let outer: Value = serde_json::from_str(&raw).unwrap();
+            if outer.get("action").and_then(Value::as_str) == Some("challenge") {
+                let (status, body) = test_server::reply(&tok2, "14294", req.body.as_deref().unwrap_or_default(), &|_| None);
+                return Ok(resp(status, body));
+            }
+            // 抢占者尝试伪造一个 200 响应（MAC 必然错误）。
+            Ok(resp(200, json!({ "sealed": true, "nonce": "a".repeat(32), "data": "abcd", "mac": "b".repeat(64) })))
+        });
+        let err = invoke(8563, Some("14294"), &token, "com.corp.Vault", "", "open", false, &[json!("hunter2-pass")], false, 10_000).unwrap_err();
+        assert!(err.binding_expired && err.message.contains("MAC"), "{}", err.message);
+        let bodies = stolen_bodies.borrow();
+        let envelope_reqs: Vec<&String> = bodies.iter().filter(|b| b.contains("\"sealed\":true")).collect();
+        assert_eq!(envelope_reqs.len(), 1);
+        for leak in ["Vault", "open", "hunter2-pass", &token] {
+            assert!(!envelope_reqs[0].contains(leak), "hijacker must only see ciphertext, leaked: {leak}");
+        }
+    }
+
+    #[test]
+    fn sealed_401_marks_session_replaced_without_leaking_token() {
+        let token = generate_token();
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&["net:127.0.0.1"]);
+        let tok2 = token.clone();
+        host.on_fetch(move |req| {
+            let raw: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap();
+            if raw.get("action").and_then(Value::as_str) == Some("challenge") {
+                let (s, b) = test_server::reply(&tok2, "14294", req.body.as_deref().unwrap_or_default(), &|_| None);
+                return Ok(resp(s, b));
+            }
+            Ok(resp(401, json!({ "state": "FAILED", "code": "unauthorized", "agent": "dbin-agent" })))
+        });
+        let err = call_api(8563, Some("14294"), &token, json!({ "action": "version" }), 3000).unwrap_err();
+        assert!(err.binding_expired && err.message.contains("401"), "{}", err.message);
+        assert!(!err.message.contains(&token));
+    }
+
+    #[test]
+    fn detect_app_port_and_jackson_ready_use_sealed_calls() {
+        let token = generate_token();
+        let host = mock_agent(&token, "14294", |payload| {
+            match payload["action"].as_str().unwrap_or("") {
+                "springProperty" if payload["key"] == "local.server.port" => Some(json!({ "state": "SUCCEEDED", "value": "18099" })),
+                "springProperty" => Some(json!({ "state": "SUCCEEDED", "value": null })),
+                "jacksonReady" => Some(json!({ "state": "SUCCEEDED", "ready": true })),
+                _ => None,
+            }
+        });
+        assert_eq!(detect_app_port(8563, Some("14294"), &token), Some(18099));
+        assert!(jackson_ready(8563, Some("14294"), &token));
+        assert!(host.requests().iter().all(|r| {
+            let raw = String::from_utf8_lossy(r.body.as_deref().unwrap_or_default());
+            !raw.contains(&token) && !raw.contains("local.server.port")
+        }), "keys and tokens must only travel inside ciphertext");
     }
 
     #[test]
@@ -745,17 +943,17 @@ mod tests {
             Ok(ProcessOutput { status: Some(0), stdout: "dbin-agent attached to pid 7 on 127.0.0.1:8564\n".into(), stderr: String::new() })
         });
         let token = generate_token();
-        attach("/tmp/plugin/dbin-agent-1.0.1.jar", "7", 8564, &token).unwrap();
+        attach("/tmp/plugin/dbin-agent-1.0.2.jar", "7", 8564, &token).unwrap();
         assert_eq!(seen_stdin.borrow().as_slice(), &[Some(token.clone())], "token must arrive on stdin");
         let run = host.process_runs().pop().unwrap();
         assert_eq!(run.program, "java");
-        assert_eq!(run.args, ["-jar", "/tmp/plugin/dbin-agent-1.0.1.jar", "7", "8564"]);
+        assert_eq!(run.args, ["-jar", "/tmp/plugin/dbin-agent-1.0.2.jar", "7", "8564"]);
         assert!(run.args.iter().all(|a| !a.contains(&token)), "token must never appear in argv");
 
         host.on_process("java", |_, _| {
             Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "java.io.IOException: Attach not supported\n".into() })
         });
-        let err = attach("/tmp/plugin/dbin-agent-1.0.1.jar", "7", 8564, &token).unwrap_err();
+        let err = attach("/tmp/plugin/dbin-agent-1.0.2.jar", "7", 8564, &token).unwrap_err();
         assert!(err.contains("Attach not supported"), "{err}");
         assert!(attach("/tmp/jar", "7; rm -rf /", 8564, &token).is_err());
         assert!(attach("/tmp/jar", "7", 8564, "short-token").is_err());

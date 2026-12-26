@@ -1,5 +1,5 @@
 //! 功能目录——把 IDE 窗口的工程绑定到它的 JVM：扫描 JVM、自动绑定工程进程、
-//! 通过 JDK Attach 挂载内置 `dbin-agent`（每次绑定生成独立的 Bearer 会话令牌）、
+//! 通过 JDK Attach 挂载内置 `dbin-agent`（每次绑定生成独立的 256 位会话密钥）、
 //! 为每个窗口分配互不冲突的回环端口，以及重新校验或释放绑定。
 //!
 //! 安全原则：
@@ -15,13 +15,8 @@ use crate::state::{Bound, DbinDebugTools, Settings, bound_json, settings, settin
 
 /// 被绑定的内置 Agent 会话是否仍在原端口响应，且认可本窗口持有的令牌并属于同一 JVM。
 fn binding_intact(bound: &Bound) -> bool {
-    if !agent::probe(bound.http_port, &bound.token) {
-        return false;
-    }
-    match agent::pid_on_port(bound.http_port, &bound.token) {
-        Some(owner) => owner == bound.pid,
-        None => true,
-    }
+    // 挑战应答验证对端持有本会话令牌，并确认响应中的 PID 就是绑定的目标 PID。
+    agent::probe(bound.http_port, Some(&bound.pid), &bound.token)
 }
 
 impl DbinDebugTools {
@@ -42,13 +37,13 @@ impl DbinDebugTools {
             // 应用可能在绑定之后才完成启动：刷新时重试运行期端口 / Jackson 探测，直到成功。
             if let Some(bound) = &mut w.bound {
                 if bound.detected_port.is_none() {
-                    bound.detected_port = agent::detect_app_port(bound.http_port, &bound.token);
+                    bound.detected_port = agent::detect_app_port(bound.http_port, Some(&bound.pid), &bound.token);
                 }
                 if bound.detected_context.is_none() {
-                    bound.detected_context = agent::detect_context_path(bound.http_port, &bound.token);
+                    bound.detected_context = agent::detect_context_path(bound.http_port, Some(&bound.pid), &bound.token);
                 }
                 if !bound.json_ready {
-                    bound.json_ready = agent::jackson_ready(bound.http_port, &bound.token);
+                    bound.json_ready = agent::jackson_ready(bound.http_port, Some(&bound.pid), &bound.token);
                 }
             }
         }
@@ -164,7 +159,7 @@ impl DbinDebugTools {
         // 从本窗口已绑定的进程切换走（或旧会话已失效）时：只停止本窗口持有令牌的旧 Agent。
         if let Some(old) = self.window_mut(ctx).bound.take() {
             if old.attached_by_us {
-                agent::stop(old.http_port, &old.token);
+                agent::stop(old.http_port, Some(&old.pid), &old.token);
             }
         }
         // 始终使用插件内置的 dbin-agent.jar（源码可复现构建），不接受工程配置指定 JAR，
@@ -176,16 +171,16 @@ impl DbinDebugTools {
         // 每次新挂载都生成独立的 256 位随机令牌，通过 stdin 交给启动器。
         let token = agent::generate_token();
         agent::attach(&jar, pid, http_port, &token)?;
-        if !agent::probe(http_port, &token) {
+        if !agent::probe(http_port, Some(pid), &token) {
             return Err(format!(
                 "内置 Agent 挂载命令已返回，但 127.0.0.1:{http_port} 的鉴权探测没有通过；可能是目标 JVM 不支持 Attach、端口被其它程序占用或监听失败，请检查目标进程日志，或在设置里修改 httpPort"
             ));
         }
         // Agent 开始监听后：探测 Spring Boot 应用实际启动的端口
         // （覆盖 `server.port=0` 和配置覆盖的情况），以及 Jackson 是否可用。
-        let detected_port = agent::detect_app_port(http_port, &token);
-        let detected_context = agent::detect_context_path(http_port, &token);
-        let json_ready = agent::jackson_ready(http_port, &token);
+        let detected_port = agent::detect_app_port(http_port, Some(pid), &token);
+        let detected_context = agent::detect_context_path(http_port, Some(pid), &token);
+        let json_ready = agent::jackson_ready(http_port, Some(pid), &token);
         let bound = Bound {
             pid: pid.to_owned(),
             app: app.to_owned(),
@@ -258,12 +253,12 @@ impl DbinDebugTools {
                 // 用户刚解绑后，不要立刻再次自动绑定同一个进程。
                 w.auto_tried = Some(bound.pid.clone());
                 if bound.attached_by_us {
-                    stop_info = Some((bound.http_port, bound.token));
+                    stop_info = Some((bound.http_port, bound.pid.clone(), bound.token));
                 }
             }
         }
-        if let Some((port, token)) = stop_info {
-            agent::stop(port, &token);
+        if let Some((port, pid, token)) = stop_info {
+            agent::stop(port, Some(&pid), &token);
         }
         json!({ "type": "bound", "ok": true, "bound": Value::Null, "message": "已解除绑定" })
     }

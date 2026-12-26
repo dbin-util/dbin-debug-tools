@@ -25,7 +25,7 @@ PKG="dbin.debug-tools-${VERSION}.oiplugin"
 echo "version=$VERSION pkg=$PKG"
 ```
 
-版本号约定：小版本每次 `+0.01`（如 `0.3.8` → `0.3.9`），不要跨到 `0.4.x`；同时改 `Cargo.toml`、`plugin.toml`、`Cargo.lock`（cargo 自动更新）并重新构建打包。
+版本号约定：小版本每次 `+0.01`（如 `0.3.9` → `0.3.10`），不要跨到 `0.4.x`；同时改 `Cargo.toml`、`plugin.toml`、`Cargo.lock`（cargo 自动更新）并重新构建打包。
 
 ## 1. 工具链：cargo、JDK 与 openidea-plugin
 
@@ -157,6 +157,16 @@ sha256 = "<签名包 SHA-256>"
 - 更换密钥（轮换）时新公钥放 `keys` 最前，旧公钥移到 `revoked-keys`，并用旧密钥背书新密钥。
 
 ## 4. 版本记录
+
+### 0.3.10（对端身份验证 + 加密信封 + 绑定失效保护）
+
+| 项目 | 值 |
+| --- | --- |
+| 源码提交 | `dbin-util/dbin-debug-tools` tag `v0.3.10` |
+| 内置 Agent | `dbin-agent` 1.0.2，`assets/dbin-agent.jar` 113,262 字节，SHA-256 `ea3f075a5a4e68ae67cdfbc63946706c5941e1735cca9a45869943fa0ba941c1` |
+| `dist/plugin.wasm` | 749,938 字节（约 732 KiB） |
+| 签名包 | `dbin.debug-tools-0.3.10.oiplugin` **372,603 字节（363.9 KiB）**，SHA-256 `9dcc1a218e318608cd127aab179d4381741d9d520413155a1a7cd0616679606e`，`package_digest` `ad4648581dc834060e5fcb72cc5b944d7c7d40cd4df489047b2d515c9333203f` |
+| 验证 | 97 个 Rust 测试通过；Agent 可复现构建 `--check` 通过；真实 JVM E2E（Python 与原生 Rust TCP 客户端双侧直连）通过；包签名经 OpenSSL Ed25519 公钥验签通过（digest 与官方 `package_digest` 一致） |
 
 ### 0.3.9（自研 mini-agent 大重构 + 强制会话令牌鉴权）
 

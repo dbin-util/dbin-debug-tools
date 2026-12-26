@@ -312,6 +312,7 @@ impl DbinDebugTools {
                 let started = std::time::Instant::now();
                 let result = agent::invoke(
                     bound.http_port,
+                    Some(&bound.pid),
                     &bound.token,
                     &call.class_name,
                     &call.bean_name,
@@ -346,14 +347,24 @@ impl DbinDebugTools {
                         }
                         out
                     }
-                    Err(error) => json!({
-                        "type": "result",
-                        "ok": false,
-                        "mode": "jvm",
-                        "command": call.command,
-                        "elapsedMs": started.elapsed().as_millis() as u64,
-                        "error": error,
-                    }),
+                    Err(failure) => {
+                        let mut out = json!({
+                            "type": "result",
+                            "ok": false,
+                            "mode": "jvm",
+                            "command": call.command,
+                            "elapsedMs": started.elapsed().as_millis() as u64,
+                            "error": failure.message,
+                        });
+                        if failure.binding_expired {
+                            // 对端身份/会话证明不匹配或连接中断：立即丢弃本地绑定，
+                            // 通知前端回到未绑定状态，要求重新挂载后才能再次调用。
+                            self.window_mut(ctx).bound = None;
+                            out["bound"] = Value::Null;
+                            out["code"] = json!("binding_expired");
+                        }
+                        out
+                    }
                 }
             }
         }

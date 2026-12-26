@@ -7,20 +7,20 @@
 
 两个 Tab 各自维护选中的方法、参数 JSON、预览和响应，切换时不会互相覆盖。自动匹配不到、或者同时匹配到多个进程时，可以在「目标进程」卡片里点击进程，或直接**手动输入 PID 绑定**。「调用」按钮固定在面板最下方。
 
-**自研 Agent 与包体积**：0.3.9 彻底移除了第三方 Arthas 运行时（`arthas-core.jar` / `arthas-boot.jar` / `arthas-agent.jar` / `arthas-spy.jar` / `arthas-client.jar` 等合计约 17.8 MB）。取而代之的是一个 **111,030 字节（约 108 KiB）**、源码完全可读且可字节级复现构建的 `dbin-agent.jar`。release 组件 `dist/plugin.wasm` 约 **716 KiB**（0.3.8 为 18.58 MB），签名安装包压缩后远小于 1 MB。挂载、探测、调用全程**不需要任何外网下载，也绝不主动访问外网**。
+**自研 Agent 与包体积**：0.3.9 彻底移除了第三方 Arthas 运行时（`arthas-core.jar` / `arthas-boot.jar` / `arthas-agent.jar` / `arthas-spy.jar` / `arthas-client.jar` 等合计约 17.8 MB）。取而代之的是一个 **113,262 字节（约 110.6 KiB）**、源码完全可读且可字节级复现构建的 `dbin-agent.jar`。release 组件 `dist/plugin.wasm` 为 **749,938 字节（约 732 KiB）**（0.3.8 为 18.58 MB），签名安装包压缩后约 **360 KiB**。挂载、探测、调用全程**不需要任何外网下载，也绝不主动访问外网**。
 
-## 内置 Agent（dbin-agent 1.0.1）
+## 内置 Agent（dbin-agent 1.0.2）
 
-`assets/dbin-agent.jar` 在编译时通过 `include_bytes!` 嵌入已签名的 `dist/plugin.wasm`，绑定时释放到插件私有数据目录（`fs.plugin_dir()`，无需额外文件系统权限），执行 `java -jar <私有目录>/dbin-agent-1.0.1.jar <pid> <httpPort>` 通过 JDK Attach API 挂载。
+`assets/dbin-agent.jar` 在编译时通过 `include_bytes!` 嵌入已签名的 `dist/plugin.wasm`，绑定时释放到插件私有数据目录（`fs.plugin_dir()`，无需额外文件系统权限），执行 `java -jar <私有目录>/dbin-agent-1.0.2.jar <pid> <httpPort>` 通过 JDK Attach API 挂载。
 
 ### 组成与第三方代码说明
 
-Jar 大小固定为 **111,030 字节**，SHA-256 为 **`531af67bf9143fb3fe713d120808a042b6d03989a49505369c268938afd27d74`**（Rust 单测与构建脚本双重锁定）：
+Jar 大小固定为 **113,262**，SHA-256 为 **`ea3f075a5a4e68ae67cdfbc63946706c5941e1735cca9a45869943fa0ba941c1`**（Rust 单测与构建脚本双重锁定）：
 
 | 内容 | 来源与用途 |
 | --- | --- |
 | `io.github.dbin.agent.AgentEntry` | 自研：外部启动器（读取 stdin 令牌、JDK Attach `loadAgent`）与进程内入口（`agentmain`） |
-| `io.github.dbin.agent.AgentServer` | 自研：仅绑定 `127.0.0.1` 的 HTTP 服务（仅 `/api`），强制 Bearer 令牌鉴权、超时控制 |
+| `io.github.dbin.agent.AgentServer` | 自研：仅绑定 `127.0.0.1` 的 HTTP 服务（仅 `/api`），零秘密挑战应答证明 + 加密信封鉴权、超时控制 |
 | `io.github.dbin.agent.Invoker` | 自研：实例查找（VmTool / Spring 容器）、反射参数转换、重载选择、Jackson 桥接与返回值序列化 |
 | `io.github.dbin.agent.Json` | 自研：无第三方依赖的 JSON 解析/序列化器（避免把 JSON 库 fat jar 塞进目标 JVM） |
 | `arthas/VmTool.java`、`VmToolMXBean.java` | 上游 Arthas 4.3.6 官方源码（Apache-2.0，保留原版权头）：仅用于 `getInstances` 枚举存活实例（JVMTI） |
@@ -49,7 +49,7 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
 
 ## 安全模型（对齐市场评审要求）
 
-本插件处理的核心风险是：自动绑定会在打开面板时触发，且要在目标 JVM 中开启一个能调用方法的入口。0.3.9 针对评审提出的每一项做了明确收敛：
+本插件处理的核心风险是：自动绑定会在打开面板时触发，且要在目标 JVM 中开启一个能调用方法的入口。0.3.10 针对评审提出的每一项做了明确收敛：
 
 1. **可执行 JAR 不来自工程设置（对应评审「Keep executable JAR selection out of project settings」）**
    - 不提供 `arthasJar` 或任何自定义 JAR 路径设置（即使工程级配置里写了 `arthasJar` 也会被忽略）。
@@ -64,11 +64,18 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
    - **最小化端点**：`HttpServer` 只注册 `/api` 一个 context，其它路径由 JDK 直接返回 **404**；非 `POST` 请求返回 **405**。
    - **每次绑定独立的强随机令牌**：插件侧生成 256 位随机令牌（64 个十六进制字符，源自 WASI `random_get` 操作系统 CSPRNG）。同一目标进程重新挂载时会先停掉旧服务并以新令牌启动，旧令牌立即失效。
    - **令牌不进命令行参数**：启动命令行参数只有 4 个（`-jar <jar> <pid> <port>`）。令牌通过 `run_process` 的 **stdin** 传给 `java -jar`，再由启动器通过 JVM Attach API 的 `loadAgent(jarPath, "<port> <token>")` 进程内参数传给目标 JVM——不出现在 `java` 或目标 JVM 的 OS 进程命令行中（`ps`、`jps -lvm` 均看不到），启动器和 Agent 的 stdout/stderr/异常消息也从不打印令牌。
-   - **所有请求强制鉴权（含 `version` 与 `stop`）**：客户端把令牌放在 `Authorization: Bearer <token>` 请求头（不在 URL、不在 body）。Agent 内存中只保留令牌的 SHA-256，用 `MessageDigest.isEqual` 做恒定时间比较；缺失或错误的令牌一律返回 **HTTP 401**（`WWW-Authenticate: Bearer`），响应体仅含 `{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}`，不泄露任何 JVM 或业务信息。
+   - **所有请求强制鉴权（含 `version` 与 `stop`）**：不接受明文 `Authorization: Bearer` 头，所有业务请求都必须是带 HMAC-SHA256 的加密信封（见下节）。Agent 内存中只保留令牌的 SHA-256，用 `MessageDigest.isEqual` 做恒定时间比较；未封装或 MAC 错误的请求一律返回 **HTTP 401**，响应体仅含 `{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}`，不泄露任何 JVM 或业务信息。
    - **令牌不离开插件内存**：令牌只保存在 Rust 插件内存的窗口状态里，**不会下发给 iframe 面板页面**（`bound_json` 不含 `token`），也不会写入工程目录。
    - **不抢占无令牌的会话**：其它窗口或外部启动的 Agent 会话（本插件没有它们的令牌）会被识别并跳过（顺延到下一个空闲端口），插件绝不会尝试停止它们或向它们发送业务请求。解绑只对本插件挂载且持有有效令牌的会话发送 `stop`，`stop` 只关闭 Agent 的 HTTP 服务并释放端口，**不会结束目标 JVM**。
 
-4. **只执行结构化方法调用，不执行脚本**
+4. **发送敏感数据前先验证对端身份，且业务数据与令牌全程密文传输（对应「Authenticate the agent before sending JVM invocation data」）**
+   - **威胁场景**：原目标 JVM 退出后，保存的回环端口被本机另一个服务抢占。若客户端直接向该端口发送方法名、参数和会话令牌，数据就会泄露给抢占者；而宿主 `HttpRequest` 只暴露普通 HTTP 请求/响应、不支持固定自签 TLS 证书链，因此我们在应用层做端到端认证与加密。
+   - **密钥派生（绑定到可信 attach 通道）**：会话令牌只经 `stdin` → `loadAgent` 进程内参数传给目标 JVM。双方各自计算 `keySeed = SHA-256(token)`（服务端只存此哈希），再按域分离标签用 `SHA-256(label || keySeed)` 派生出服务端证明密钥 `kSrv`、消息认证密钥 `kMac` 与加密密钥 `kEnc`。
+   - **发送业务数据前的挑战应答（`action: "challenge"`）**：客户端每次业务请求前先生成 128 位随机 `nonce`，发送**不含任何令牌、鉴权头、方法名或参数**的 `{"action":"challenge","nonce":"..."}`。真实 Agent 返回自身 `pid` 与 `proof = HMAC-SHA256(kSrv, "server\n<pid>\n<nonce>")`。客户端用恒定时间比较校验 `proof`，并核对 `pid` 等于当前绑定的目标 PID。任何拿不到会话密钥的端口抢占者都无法伪造这个证明——证明不通过时客户端**立即中止，绝不发送后续业务请求**。
+   - **加密信封与防重放（`sealed: true`）**：类名、方法名、原始参数、`token` 与目标 `pid` 全部封装进密文（`kEnc` + `nonce` 的 SHA-256 计数器密钥流 XOR，消息完整性由 `HMAC-SHA256(kMac, "req\n<nonce>\n<data>")` 保证）。Agent 解密后还会在内层再次核对 `SHA-256(token)` 与自身 `pid`。响应同样用新的服务端随机 nonce 加密，其 MAC 额外绑定客户端请求的 nonce，防止抢占者重放旧响应或伪造结果。**即使抢占发生在挑战之后、发送之前，新占用者也只能看到纯十六进制密文，拿不到也改不了任何业务数据或令牌。**
+   - **对端不符或断连即视为绑定失效**：挑战连接失败/超时、HTTP 非 200、证明或 PID 不匹配、业务信封返回 401、响应格式异常或响应 MAC 不符、发送阶段连接中断——一律返回带 `code: "binding_expired"` 的失败结果，**立即清除插件内该窗口的 `bound` 并同步 `bound: null` 到面板**，要求用户重新绑定挂载后才能再次调用，绝不自动把参数重发到另一条未验证的连接。唯一例外是业务执行超时（常见于停在调试断点，原 Agent 会话仍健康），保留绑定并提示 Resume 后重试。
+
+5. **只执行结构化方法调用，不执行脚本**
    - 进程内接口只接受 JSON：`className`、`beanName`、`method`、`isStatic`、`args`（原始 JSON 值数组）、`useJackson`、`timeoutMs`。类名与方法名在插件侧还有字符白名单校验，PID 只接受纯数字。
    - 没有 OGNL 引擎、没有脚本字符串拼接，不存在 OGNL 表达式注入面。目标方法自身抛出的业务异常立即返回失败，绝不会为了“试别的实例”而重复执行业务副作用。
 
@@ -140,7 +147,7 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
 | `project.read` | Low | 读取工程内 `pom.xml` / `application*.yml` / 源码文件，推断主类、包名、端口、context-path 与 POJO 模板字段 |
 | `process:jps` | High | 执行 `jps -lvm` 列出本机 JVM 供选择与打分 |
 | `process:java` | High | 仅执行 `java -jar <插件私有目录>/dbin-agent-<version>.jar <pid> <httpPort>`（通过 JDK Attach API 挂载内置自研 Agent；令牌经 stdin 传入）。除此之外不运行其它 Java 命令 |
-| `net:127.0.0.1` | Medium | 访问 `http://127.0.0.1:<agentPort>/api`（带 Bearer 令牌的 Agent 请求）以及「HTTP 调用」Tab 发往 `127.0.0.1` 目标应用的请求 |
+| `net:127.0.0.1` | Medium | 访问 `http://127.0.0.1:<agentPort>/api`（挑战应答与加密信封 Agent 请求）以及「HTTP 调用」Tab 发往 `127.0.0.1` 目标应用的请求 |
 
 磁盘写入仅限插件私有数据目录（API `fs.plugin_dir()`，无需 `fs.*` 能力）：释放内置 `dbin-agent-<version>.jar`；Agent 在目标 JVM 内按需把原生小库解压到系统临时目录并标记 `deleteOnExit`。不读取也不写入 `~/.arthas`。
 
@@ -151,7 +158,7 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
 | `autoBind` | `true` | 打开面板/刷新时是否自动绑定当前工程的 JVM（失败后可手动输入 PID 绑定） |
-| `httpPort` | `8563` | 内置 Agent HTTP 端口（只监听 `127.0.0.1`，仅 `POST /api` 且需 Bearer 令牌；被其它窗口或外部 Agent 会话占用时自动顺延，如 8564） |
+| `httpPort` | `8563` | 内置 Agent HTTP 端口（只监听 `127.0.0.1`，仅 `POST /api`，需挑战证明与加密信封；被其它窗口或外部 Agent 会话占用时自动顺延，如 8564） |
 | `appPort` | `0` | 应用 HTTP 端口覆盖；`0` 表示自动识别：运行期经 Agent 读 Spring `local.server.port` / `server.port`（含随机端口）→ `-Dserver.port=` → 项目配置文件（支持 `bootstrap` active profile、Boot 1.x `context-path`、`${PORT:8080}` 占位）→ 8080 |
 | `invokeTimeoutSec` | `300` | 调用超时时间（秒，5–3600），同时作用于进程内 Agent 调用与 HTTP 请求；停在断点时请 Resume 或调大此值 |
 
@@ -175,7 +182,7 @@ webview/index.html      ←→  src/lib.rs (Plugin / Views / LanguageFeatures)
                                  │    ├─ java.rs      Java 词法 + 轻量解析：类、注解、方法、参数类型
                                  │    ├─ spring.rs    映射注解 → Endpoint，参数归类，JSON 模板
                                  │    └─ project.rs   pom/gradle 名称、主类、端口、context-path
-                                 └─ src/agent/        【功能】与内置 Agent 交互：jps 解析打分、stdin 令牌 attach、带 Bearer 的 JSON API 与探测
+                                 └─ src/agent/        【功能】与内置 Agent 交互：jps 解析打分、stdin 令牌 attach、挑战应答验证与加密信封 API（crypto.rs 纯 std 实现 SHA-256/HMAC/信封）
                                       └─ mod.rs
 
 tools/agent/                 自研 Agent 完整 Java 源码（src/io/github/dbin/agent）+ 上游 VmTool 源码（src/arthas）+ 原生小库与许可证
@@ -203,7 +210,7 @@ scripts/pack.py              生成未签名 .oiplugin（只含清单引用文�
 ```sh
 rustup target add wasm32-wasip2
 python3 scripts/build_agent.py --check
-cargo test                                   # 96 个 Rust 单元测试（MockHost）
+cargo test                                   # 97 个 Rust 单元测试（MockHost）
 cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
 openidea-plugin check .
@@ -222,7 +229,7 @@ cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
 日常未签名打包用 `scripts/pack.py`（只依赖 Python 标准库）：
 
 ```sh
-python3 scripts/pack.py           # 打包现有 dist/plugin.wasm（输出 dbin.debug-tools-0.3.9.oiplugin）
+python3 scripts/pack.py           # 打包现有 dist/plugin.wasm（输出 dbin.debug-tools-0.3.10.oiplugin）
 python3 scripts/pack.py --build   # 先普通 cargo build --release --target wasm32-wasip2 再打包
 ```
 
@@ -232,7 +239,7 @@ python3 scripts/pack.py --build   # 先普通 cargo build --release --target was
 
 ```sh
 openidea-plugin pack . --key allen.key --publisher dbin
-openidea-plugin check dbin.debug-tools-0.3.9.oiplugin
+openidea-plugin check dbin.debug-tools-0.3.10.oiplugin
 openidea-plugin pack .   # 不带 --key 生成未签名包
 ```
 
