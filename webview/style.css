@@ -99,7 +99,7 @@
   .badge--manual { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
   .badge--takeover { background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--info); }
   .badge--verb { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-family: var(--mono); }
-  .badge--ognl { background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--info); font-family: var(--mono); }
+  .badge--jvm { background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--info); font-family: var(--mono); }
 
   /* 已绑定行 */
   .bound { display: flex; align-items: center; gap: 7px; min-width: 0; }

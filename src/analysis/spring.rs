@@ -2,7 +2,7 @@
 //!
 //! 带 Spring 映射的方法成为 HTTP 端点：动词、路径（类前缀 + 方法路径），每个参数
 //! 归类为路径变量、查询参数、请求头、请求体或普通参数。其他所有 public 方法成为
-//! 进程内 OGNL 调用。每个方法还会生成 JSON 参数模板，让编辑器从合法的内容开始。
+//! 进程内直调。每个方法还会生成 JSON 参数模板，让编辑器从合法的内容开始。
 
 use std::collections::HashMap;
 
@@ -10,19 +10,17 @@ use serde_json::{Map, Value, json};
 
 use super::java::{Ann, JavaFile, Method, Param};
 
-/// 方法参数引用的工程 POJO：全限定类名及其实例字段
-/// （用于预填和解释模板）。
+/// 方法参数引用的工程 POJO：实例字段及枚举常量（用于预填和解释参数模板；
+/// 实际类型由 Agent 在 JVM 内按反射参数类型解析，无需在插件侧传类名）。
 #[derive(Clone, Debug, Default)]
 pub struct PojoInfo {
-    /// 全限定类名，例如 `com.demo.model.User`。
-    pub class: String,
     pub fields: Vec<(String, String)>,
     /// 类型为枚举时的常量（`Status.ACTIVE` → `"ACTIVE"`）。
     pub enum_values: Vec<String>,
 }
 
 /// 方法参数引用的工程 POJO 类型，按简单类型名索引：`User` →
-/// `PojoInfo { class: "com.demo.model.User", fields: [...], enum_values: [] }`。
+/// `PojoInfo { fields: [...], enum_values: [] }`（参数类型由 Agent 在 JVM 内按反射解析）。
 pub type Fields = HashMap<String, PojoInfo>;
 
 /// 参数模板中展开工程 POJO 的最大嵌套深度。
@@ -35,7 +33,7 @@ pub enum Place {
     Query,
     Body,
     Header,
-    /// 未加注解的参数：对 OGNL 按位置传参，对 HTTP 是查询字段。
+    /// 未加注解的参数：对进程内直调按位置传参，对 HTTP 是查询字段。
     Arg,
 }
 
@@ -67,8 +65,8 @@ pub struct ParamInfo {
 pub enum Mode {
     /// Spring 端点：对已绑定的应用通过 HTTP 调用。
     Http { verb: String, paths: Vec<String> },
-    /// 在 JVM 内通过 Arthas（ognl / vmtool）调用。
-    Ognl,
+    /// 在 JVM 内通过内置 Agent 进程内直调。
+    Jvm,
 }
 
 #[derive(Clone, Debug)]
@@ -78,7 +76,7 @@ pub struct Endpoint {
     pub line: usize,
     pub end_line: usize,
     pub class: String,
-    /// 默认的 Spring bean 名称（`vmtool getInstances` 找不到类时，
+    /// 默认的 Spring bean 名称（存活实例找不到时，
 /// 用于通过 ApplicationContext 定位实例）。
     pub bean: String,
     pub method: String,
@@ -87,14 +85,14 @@ pub struct Endpoint {
     pub mode: Mode,
     pub params: Vec<ParamInfo>,
     pub label: String,
-    /// 端点主模式（映射方法为 HTTP，其余为 OGNL）的参数模板。
+    /// 端点主模式（映射方法为 HTTP，其余为进程内直调）的参数模板。
     pub template: String,
-    /// Arthas（OGNL / vmtool）调用的按位置参数模板；任意 public 方法，
-/// 无论是否映射，都可以通过 Arthas 调用。
-    pub ognl_template: String,
+    /// 进程内直调的按位置参数模板；任意 public 方法，
+/// 无论是否映射，都可以通过进程内直调调用。
+    pub jvm_template: String,
     /// 是否存在带 `@RequestBody` 注解的参数。
     pub has_body: bool,
-    /// 此文件已知的工程 POJO 类型，用于为 OGNL 调用构造对象参数
+    /// 此文件已知的工程 POJO 类型，用于为进程内直调参数预填对象字段
 /// （按类名反序列化）。
     pub fields: Fields,
 }
@@ -127,7 +125,7 @@ impl Endpoint {
             "static": self.is_static,
             "params": params,
             "template": self.template,
-            "ognlTemplate": self.ognl_template,
+            "jvmTemplate": self.jvm_template,
         });
         match &self.mode {
             Mode::Http { verb, paths } => {
@@ -136,8 +134,8 @@ impl Endpoint {
                 out["paths"] = json!(paths);
                 out["path"] = json!(paths.first().cloned().unwrap_or_default());
             }
-            Mode::Ognl => {
-                out["mode"] = json!("ognl");
+            Mode::Jvm => {
+                out["mode"] = json!("jvm");
             }
         }
         out
@@ -173,7 +171,7 @@ pub fn is_boolean(ty: &str) -> bool {
     matches!(base_type(ty), "boolean" | "Boolean")
 }
 
-/// 模板和 OGNL 字面量构造器自己处理的类型：标量、字符串、集合、Map 和数组。
+/// 参数模板预填自己处理的类型：标量、字符串、集合、Map 和数组。
 /// 其他类型可能是工程 POJO，其字段可以展开进模板。
 pub fn is_builtin_type(ty: &str) -> bool {
     let ty = ty.trim();
@@ -217,7 +215,7 @@ fn sample_pojo(ty: &str, fields: &Fields, depth: u8) -> Option<Value> {
     let mut map = Map::new();
     for (name, fty) in &info.fields {
         // 标量 / 集合取零值示例；嵌套的工程 POJO 或枚举展开为对应类型的值；
-// 其他保持 null，让 OGNL 传 null，而不是因虚构对象报错。
+// 其他保持 null，让直调传 null，而不是因虚构对象报错。
         let value = if is_builtin_type(fty) {
             sample_zero(fty)
         } else {
@@ -245,7 +243,7 @@ pub fn sample_zero(ty: &str) -> Value {
         "Map" | "HashMap" | "LinkedHashMap" | "TreeMap" | "JSONObject" | "java.util.Map" | "java.util.HashMap"
         | "java.util.LinkedHashMap" | "java.util.TreeMap" => json!({}),
         "Object" => Value::Null,
-        // 未知类型（Servlet / 框架注入参数、工程中无源码的类）：null 可以干净地传给 OGNL；
+        // 未知类型（Servlet / 框架注入参数、工程中无源码的类）：null 可以干净地传给 Agent；
 // 对象 `{}` 则无法构造字面量。
         _ => Value::Null,
     }
@@ -502,7 +500,7 @@ fn template_json(endpoint_params: &[ParamInfo], http: bool, paths: &[String], fi
             }
             Place::Arg => {
                 if !http {
-                    // 对 OGNL 来说每个参数都按位置传递且必须提供，键为声明的名称；
+                    // 对进程内直调来说每个参数都按位置传递且必须提供，键为声明的名称；
 // 工程 POJO 展开为字段组成的对象。
                     let value = sample_pojo(&p.ty, fields, MAX_FIELDS_DEPTH).unwrap_or_else(|| sample_zero(&p.ty));
                     map.insert(p.key.clone(), value);
@@ -550,7 +548,7 @@ pub fn endpoints_with(file: &JavaFile, fields: &Fields) -> Vec<Endpoint> {
         }
         let params: Vec<ParamInfo> = method.params.iter().map(param_info).collect();
         let has_body = params.iter().any(|p| p.place == Place::Body);
-        let ognl_template = template_json(&params, false, &[], fields);
+        let jvm_template = template_json(&params, false, &[], fields);
         let (mode, label, template) = match mapping {
             Some((verb, paths)) => {
                 let mut full = Vec::new();
@@ -569,7 +567,7 @@ pub fn endpoints_with(file: &JavaFile, fields: &Fields) -> Vec<Endpoint> {
             None => {
                 let signature_params: Vec<&str> = method.params.iter().map(|p| p.ty.as_str()).collect();
                 let label = format!("{bean}.{}({})", method.name, signature_params.join(", "));
-                (Mode::Ognl, label, ognl_template.clone())
+                (Mode::Jvm, label, jvm_template.clone())
             }
         };
         out.push(Endpoint {
@@ -585,7 +583,7 @@ pub fn endpoints_with(file: &JavaFile, fields: &Fields) -> Vec<Endpoint> {
             params,
             label,
             template,
-            ognl_template,
+            jvm_template,
             has_body,
             fields: fields.clone(),
         });
@@ -674,9 +672,9 @@ public class OrderController {
         assert_eq!(eps[0].params[0].key, "userId");
         assert_eq!(eps[0].params[1].key, "roleId");
         assert_eq!(eps[0].bean, "orderController");
-        // 映射方法也附带 OGNL 模板，以便通过 Arthas 调用。
-        assert_eq!(eps[0].ognl_template, "{\n  \"userId\": \"1\",\n  \"roleId\": \"1\"\n}");
-        assert_eq!(eps[0].to_json()["ognlTemplate"], eps[0].ognl_template);
+        // 映射方法也附带进程内直调模板，以便通过内置 Agent 调用。
+        assert_eq!(eps[0].jvm_template, "{\n  \"userId\": \"1\",\n  \"roleId\": \"1\"\n}");
+        assert_eq!(eps[0].to_json()["jvmTemplate"], eps[0].jvm_template);
     }
 
     #[test]
@@ -733,7 +731,6 @@ public class OrderController {
         fields.insert(
             "User".to_owned(),
             PojoInfo {
-                class: "com.demo.model.User".to_owned(),
                 fields: vec![("name".to_owned(), "String".to_owned()), ("age".to_owned(), "Integer".to_owned())],
                 enum_values: Vec::new(),
             },
@@ -742,13 +739,13 @@ public class OrderController {
         let save = &eps[4];
         assert_eq!(label(save), "GET /api/save_user");
         assert_eq!(save.template, "{\n  \"name\": \"\",\n  \"age\": 0\n}");
-        assert_eq!(save.ognl_template, "{\n  \"u\": {\n    \"name\": \"\",\n    \"age\": 0\n  }\n}");
+        assert_eq!(save.jvm_template, "{\n  \"u\": {\n    \"name\": \"\",\n    \"age\": 0\n  }\n}");
         assert_eq!(save.to_json()["template"], save.template);
-        assert_eq!(save.to_json()["ognlTemplate"], save.ognl_template);
+        assert_eq!(save.to_json()["jvmTemplate"], save.jvm_template);
     }
 
     #[test]
-    fn non_mapped_public_methods_become_ognl_endpoints() {
+    fn non_mapped_public_methods_become_jvm_endpoints() {
         let eps = sample_endpoints();
         let labels: Vec<&str> = eps.iter().map(label).collect();
         assert_eq!(
@@ -765,11 +762,11 @@ public class OrderController {
             ]
         );
         let helper = &eps[6];
-        assert_eq!(helper.mode, Mode::Ognl);
+        assert_eq!(helper.mode, Mode::Jvm);
         assert!(helper.is_static);
         assert_eq!(helper.template, "{\n  \"a\": \"\",\n  \"b\": 0\n}");
         let inst = &eps[7];
-        assert_eq!(inst.mode, Mode::Ognl);
+        assert_eq!(inst.mode, Mode::Jvm);
         assert!(!inst.is_static);
         assert_eq!(inst.template, "{\n  \"tags\": [],\n  \"counts\": {}\n}");
         // private 和 main 不提供

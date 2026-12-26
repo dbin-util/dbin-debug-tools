@@ -1,12 +1,12 @@
 //! `invoke` 功能目录——面向面板的调用处理：读取当前 Java 文件的方法列表、
-//! 解析工程中的 POJO / 枚举类型、生成请求预览并执行 HTTP / Arthas 调用。
+//! 解析工程中的 POJO / 枚举类型、生成请求预览并执行 HTTP / 进程内调用。
 
 use std::collections::HashSet;
 
 use openidea_plugin::{Error, HttpRequest, Invocation, host};
 use serde_json::{Value, json};
 
-use crate::arthas;
+use crate::agent;
 use crate::invoke;
 use crate::analysis::java;
 use crate::analysis::spring::{self, Endpoint};
@@ -38,9 +38,9 @@ pub(crate) fn read_editor(ctx: &Invocation) -> Result<EditorContext, String> {
     Ok(EditorContext { path, file, endpoints, line })
 }
 
-/// 解析插件已知的工程类型信息，用于方法参数（含嵌套字段）：POJO / record 的
-/// 实例字段、枚举的常量。通过编辑器文件的 import 和 package 在同名类型中选择
-/// 正确的类；需要有文件源码（来自依赖 jar 的类型无法解析，会在预览中提示）。
+/// 解析插件已知的工程类型信息，用于方法参数的模板预填（含嵌套字段）：
+/// POJO / record 的实例字段、枚举的常量。通过编辑器文件的 import 和 package
+/// 在同名类型中选择正确的类；找不到源码的类型不预填字段（参数仍会传给 Agent 转换）。
 fn resolve_fields(ctx: &Invocation, file: &java::JavaFile) -> spring::Fields {
     let mut out = spring::Fields::new();
     let Some(project) = ctx.project() else { return out };
@@ -89,7 +89,6 @@ fn resolve_fields(ctx: &Invocation, file: &java::JavaFile) -> spring::Fields {
         let Ok(text) = project.read_file(&path) else { continue };
         let parsed = java::parse(&text);
         let package = parsed.as_ref().map(|p| p.package.clone()).unwrap_or_default();
-        let class = if package.is_empty() { simple.clone() } else { format!("{package}.{simple}") };
         let enum_values = if parsed.as_ref().is_some_and(|p| p.kind == "enum") || java::fields(&text).is_empty() {
             java::enum_constants(&text)
         } else {
@@ -100,12 +99,9 @@ fn resolve_fields(ctx: &Invocation, file: &java::JavaFile) -> spring::Fields {
         for (_, fty) in &declared {
             push_type(fty, &package, &imports, &mut queue);
         }
-        // 没有显式字段的类（标记 DTO、没有字段的 record）仍是可解析类型：
-// Jackson 可以在目标 JVM 中用 `{}` 构造它。
-        out.insert(
-            simple,
-            spring::PojoInfo { class, fields: declared, enum_values },
-        );
+        // 没有显式字段的类（标记 DTO、没有字段的 record）仍是可解析类型，
+        // 可用于预填 `{}` 模板；Agent 在目标 JVM 内按反射类型完成构造。
+        out.insert(simple, spring::PojoInfo { fields: declared, enum_values });
     }
     out
 }
@@ -183,7 +179,7 @@ impl DbinDebugTools {
         let text = msg.get("params").and_then(Value::as_str).unwrap_or("");
         let editor = read_editor(ctx)?;
         let mut ep = editor.endpoints.into_iter().find(|e| e.id == id).ok_or_else(|| "方法已变化，请重新选择方法".to_owned())?;
-        // POJO 参数在 JVM 内按类名构造，所以每次 preview / invoke 也需要解析工程中的 POJO 类。
+        // 每次 preview / invoke 重新解析工程 POJO，确保参数模板与预览提示随源码更新。
         ep.fields = resolve_fields(ctx, &editor.file);
         let params: Value = serde_json::from_str(text).map_err(|e| format!("JSON 语法错误：{e}"))?;
         if !params.is_object() {
@@ -243,8 +239,8 @@ impl DbinDebugTools {
             Err(error) => {
                 let mode = match tab {
                     Some("http") => "http",
-                    Some("arthas") => "ognl",
-                    _ => if ep.is_http() { "http" } else { "ognl" },
+                    Some("jvm") => "jvm",
+                    _ => if ep.is_http() { "http" } else { "jvm" },
                 };
                 return json!({ "type": "result", "ok": false, "mode": mode, "error": error });
             }
@@ -303,32 +299,40 @@ impl DbinDebugTools {
                     }
                 }
             }
-            invoke::Built::Ognl { call, .. } => {
+            invoke::Built::Jvm { call, .. } => {
                 let Some(bound) = self.window(ctx).and_then(|w| w.bound.clone()) else {
                     return json!({
                         "type": "result",
                         "ok": false,
-                        "mode": "ognl",
+                        "mode": "jvm",
                         "command": call.command,
-                        "error": "尚未绑定目标进程：请先在上方选择 PID 绑定（实例方法要通过 Arthas 调用）",
+                        "error": "尚未绑定目标进程：请先在上方选择 PID 绑定（进程内调用需要连接到目标 JVM）",
                     });
                 };
                 let started = std::time::Instant::now();
-                let (result, used_fallback, via) =
-                    run_ognl(bound.http_port, &call, timeout_ms, bound.json_ready);
+                let result = agent::invoke(
+                    bound.http_port,
+                    &bound.token,
+                    &call.class_name,
+                    &call.bean_name,
+                    &call.method,
+                    call.is_static,
+                    &call.args,
+                    bound.json_ready,
+                    timeout_ms,
+                );
                 match result {
-                    Ok(output) => {
+                    Ok(outcome) => {
                         let elapsed = started.elapsed().as_millis() as u64;
-                        let raw = output.value.unwrap_or_default();
-                        let unwrapped = arthas::pretty_value(&raw);
-                        let (display, is_json) = match pretty_json(&unwrapped) {
+                        let raw = outcome.value;
+                        let (display, is_json) = match pretty_json(&raw) {
                             Some(pretty) => (pretty, true),
-                            None => (unwrapped, false),
+                            None => (raw.clone(), false),
                         };
                         let mut out = json!({
                             "type": "result",
                             "ok": true,
-                            "mode": "ognl",
+                            "mode": "jvm",
                             "value": raw,
                             "display": display,
                             "command": call.command,
@@ -337,11 +341,7 @@ impl DbinDebugTools {
                         if is_json {
                             out["json"] = json!(true);
                         }
-                        // 回退时报告实际执行的命令。
-                        if let Some(cmd) = used_fallback {
-                            out["command"] = json!(cmd);
-                        }
-                        if let Some(via) = via {
+                        if let Some(via) = outcome.via {
                             out["via"] = json!(via);
                         }
                         out
@@ -349,7 +349,7 @@ impl DbinDebugTools {
                     Err(error) => json!({
                         "type": "result",
                         "ok": false,
-                        "mode": "ognl",
+                        "mode": "jvm",
                         "command": call.command,
                         "elapsedMs": started.elapsed().as_millis() as u64,
                         "error": error,
@@ -357,38 +357,6 @@ impl DbinDebugTools {
                 }
             }
         }
-    }
-}
-
-/// 以指定超时执行一次 OGNL / vmtool 调用。当 `json` 为 true 且目标有 Jackson 时，
-/// 使用命令的 JSON 序列化版本，使对象结果以 JSON 文本返回。当 `vmtool getInstances`
-/// 找不到类或没有实例时，通过 Spring ApplicationContext 重试（先按 bean 名、再按
-/// 类型查找，类不是 Spring bean 时用 `AutowireCapableBeanFactory.createBean` 新建实例）。
-///
-/// 返回输出（主命令产生时为 `None`，回退命令产生时为 `Some(回退命令)`），
-/// 以及实例的获取方式（`"springBean"` / `"newInstance"`）。
-fn run_ognl(
-    port: u16,
-    call: &invoke::OgnlCall,
-    timeout_ms: u32,
-    json: bool,
-) -> (Result<arthas::ExecOutput, String>, Option<String>, Option<&'static str>) {
-    let command = call.exec_command(json);
-    match arthas::exec(port, command, timeout_ms) {
-        Ok(output) => (Ok(output), None, None),
-        Err(error)
-            if !call.fallbacks.is_empty()
-                && (is_missing_class(&error)
-                    || ((error.contains("IndexOutOfBoundsException")
-                        || error.contains("Can not find any instance"))
-                        && instances_empty(port, call))) =>
-        {
-            match run_fallbacks(port, call, &error, timeout_ms, json) {
-                Ok((output, used, via)) => (Ok(output), Some(used), Some(via)),
-                Err(err) => (Err(err), None, None),
-            }
-        }
-        Err(error) => (Err(error), None, None),
     }
 }
 
@@ -412,59 +380,6 @@ fn pretty_json(text: &str) -> Option<String> {
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
     serde_json::to_string_pretty(&value).ok()
-}
-
-fn is_missing_class(error: &str) -> bool {
-    error.contains("Can not find class by class name") || error.contains("ClassNotFoundException")
-}
-
-/// 不带表达式地探测 `getInstances`：`@Type[][isEmpty=true;size=0]`
-/// 表示类已加载但 JVM 中没有任何实例。
-fn instances_empty(port: u16, call: &invoke::OgnlCall) -> bool {
-    let Some(probe) = &call.instances_probe else { return false };
-    match arthas::exec(port, probe, 5000) {
-        Ok(out) => {
-            let raw = out.value.unwrap_or_default();
-            raw.contains("isEmpty=true") || raw.contains("size=0")
-        }
-        Err(_) => false,
-    }
-}
-
-fn run_fallbacks(
-    port: u16,
-    call: &invoke::OgnlCall,
-    original: &str,
-    timeout_ms: u32,
-    json: bool,
-) -> Result<(arthas::ExecOutput, String, &'static str), String> {
-    let mut last = None;
-    for fallback in &call.fallbacks {
-        let command = if json {
-            fallback.json_command.as_deref().unwrap_or(&fallback.command)
-        } else {
-            &fallback.command
-        };
-        match arthas::exec(port, command, timeout_ms) {
-            Ok(out) => return Ok((out, command.to_owned(), fallback.via)),
-            Err(err) => last = Some(err),
-        }
-    }
-    Err(explain_instance_miss(original, last.as_deref()))
-}
-
-fn explain_instance_miss(original: &str, last: Option<&str>) -> String {
-    let hint = if is_missing_class(original) {
-        "类可能尚未被 JVM 加载，或包名/类名与运行的代码不一致"
-    } else {
-        "类已加载，但 JVM 中还没有它的实例（Spring Bean 可能尚未初始化，或它不是 Spring Bean）"
-    };
-    match last {
-        Some(last) => format!(
-            "{original}\n提示：{hint}；已尝试通过 Spring ApplicationContext 获取 Bean，以及用默认构造新建实例，仍失败：{last}"
-        ),
-        None => format!("{original}\n提示：{hint}"),
-    }
 }
 
 fn fetch_error(error: Error, url: &str) -> String {

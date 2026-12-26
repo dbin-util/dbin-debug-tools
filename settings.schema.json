@@ -4,35 +4,28 @@
       "type": "boolean",
       "title": "自动绑定当前工程的 JVM",
       "group": "连接",
-      "description": "开启后，打开面板或刷新时若尚未绑定进程，会自动挂载与当前工程匹配的 JVM。匹配不到、或同时匹配到多个时，在面板「目标进程」里点击进程，或手动输入 PID 绑定。",
+      "description": "开启后，打开面板或刷新时若尚未绑定进程，会自动挂载与当前工程匹配的内置 Agent。匹配不到、或同时匹配到多个时，在面板「目标进程」里点击进程，或手动输入 PID 绑定。",
       "default": true
     },
     "httpPort": {
       "type": "integer",
-      "title": "Arthas HTTP API 端口（--http-port）",
+      "title": "内置 Agent HTTP 端口",
       "group": "连接",
-      "description": "Arthas agent 监听 HTTP API 的端口，调用与 OGNL 命令都发往 http://127.0.0.1:<端口>/api。若目标 PID 已有 Arthas 会话占用该端口，会先停止旧会话再重新挂载；若端口已被另一个 IDE 窗口的绑定占用，会自动顺延到下一个空闲端口（如 8564，telnet 同步顺延）；若端口属于其它进程，则拒绝绑定。",
+      "description": "内置 Agent 只在本机回环地址 127.0.0.1 监听 HTTP（仅 POST /api，所有请求均需 Bearer 会话令牌鉴权）。若端口已被其它窗口或外部 Agent 会话占用，会自动顺延到下一个空闲端口（如 8564）。",
       "default": 8563
-    },
-    "telnetPort": {
-      "type": "integer",
-      "title": "Arthas telnet 端口（--telnet-port）",
-      "group": "连接",
-      "description": "与 HTTP 端口一起传给 arthas-boot 的 telnet 端口，挂载时 agent 会同时监听这两个端口。",
-      "default": 3658
     },
     "appPort": {
       "type": "integer",
       "title": "应用 HTTP 端口覆盖",
       "group": "调用",
-      "description": "0 表示自动识别：优先使用通过 Arthas 从 Spring 环境读到的实际启动端口（local.server.port，其次 server.port，server.port=0 的随机端口也能识别），其次依次为 JVM 启动参数里的 -Dserver.port、项目配置文件 application.properties/yml/yaml 里的 server.port，最后回退到 8080。每次调用前也可以在面板里临时修改端口。",
+      "description": "0 表示自动识别：优先使用通过内置 Agent 从 Spring 环境读到的实际启动端口（local.server.port，其次 server.port，server.port=0 的随机端口也能识别），其次依次为 JVM 启动参数里的 -Dserver.port、项目配置文件 application.properties/yml/yaml 里的 server.port，最后回退到 8080。每次调用前也可以在面板里临时修改端口。",
       "default": 0
     },
     "invokeTimeoutSec": {
       "type": "integer",
       "title": "调用超时时间（秒）",
       "group": "调用",
-      "description": "Arthas 或 HTTP 调用等待结果的最长时间（5–3600 秒，默认 300 秒）。程序停在调试断点时会等到 Resume 之后才返回，可适当调大；Arthas 自带的 30 秒强制中断限制已同步放宽到该值。",
+      "description": "进程内或 HTTP 调用等待结果的最长时间（5–3600 秒，默认 300 秒）。程序停在调试断点时会等到 Resume 之后才返回，可适当调大；进程内调用的超时时间也会同步传给目标 JVM 内的 Agent。",
       "default": 300
     }
   }

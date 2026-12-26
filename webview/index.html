@@ -44,8 +44,8 @@
 
     <!-- 调用方式：两个 Tab -->
     <div class="tabs" role="tablist" aria-label="调用方式">
-      <button class="tab is-active" id="tab-arthas" role="tab" aria-selected="true" data-tab="arthas" title="通过 Arthas 在目标 JVM 内执行 OGNL / vmtool（所有 public 方法，包括 Controller 映射方法）">
-        Arthas 调用 <span class="tab__count" id="count-arthas">0</span>
+      <button class="tab is-active" id="tab-jvm" role="tab" aria-selected="true" data-tab="jvm" title="通过内置轻量 Agent 在目标 JVM 内直接调用（所有 public 方法，包括 Controller 映射方法）">
+        进程内调用 <span class="tab__count" id="count-jvm">0</span>
       </button>
       <button class="tab" id="tab-http" role="tab" aria-selected="false" data-tab="http" title="通过 HTTP 请求调用 Spring 接口">
         HTTP 调用 <span class="tab__count" id="count-http">0</span>
@@ -116,7 +116,7 @@
       <!-- 预览：放在最底部，默认折叠 -->
       <div class="sec sec--toggle" id="preview-toggle" role="button" tabindex="0" aria-expanded="false" aria-controls="preview-card">
         <span class="chev" id="preview-chev">▸</span>
-        <span id="preview-label">Arthas 命令预览</span>
+        <span id="preview-label">调用预览</span>
         <span class="sec__hint" id="preview-hint">点击展开</span>
       </div>
       <div class="card" id="preview-card" hidden>

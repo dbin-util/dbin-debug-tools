@@ -18,130 +18,111 @@
 每次开新终端，先执行这段把环境准备好：
 
 ```sh
-export PATH="$HOME/.cargo/bin:$PATH"          # 让 cargo / openidea-plugin 能被找到
+export PATH="$HOME/.cargo/bin:$PATH"
 cd /Users/dbin/project/openSource/openidea-arthas-invoke
-VERSION=$(grep -m1 '^version' plugin.toml | sed 's/.*"\(.*\)".*/\1/')   # 从 plugin.toml 读版本号
+VERSION=$(grep -m1 '^version' plugin.toml | sed 's/.*"\(.*\)".*/\1/')
 PKG="dbin.debug-tools-${VERSION}.oiplugin"
 echo "version=$VERSION pkg=$PKG"
 ```
 
-## 1. 安装 openidea-plugin（打包/校验/签名都靠它）
+版本号约定：小版本每次 `+0.01`（如 `0.3.8` → `0.3.9`），不要跨到 `0.4.x`；同时改 `Cargo.toml`、`plugin.toml`、`Cargo.lock`（cargo 自动更新）并重新构建打包。
 
-`cargo` 是 Rust 的官方构建工具和包管理器（含 `rustc` 编译器、`rustup` 版本管理器）。
-`openidea-plugin` 本身是用 Rust 写的，官方发布了源码，所以用 `cargo install` 从源码编译安装即可：
+## 1. 工具链：cargo、JDK 与 openidea-plugin
 
-```sh
-cargo install --locked --git https://github.com/l0ng-ai/openidea ide-host --bin openidea-plugin --tag v0.1.63
-```
-
-- 产物：`~/.cargo/bin/openidea-plugin`（本机 arm64 原生二进制，之后不再依赖 Docker）
-- 首次编译约 5–20 分钟，依赖与 `target/` 会占几 GB；装完可 `cargo clean` 或删 `~/.cargo/git`、`~/.cargo/registry` 里的缓存
-- 如果提示 `cargo: command not found`，先 `export PATH="$HOME/.cargo/bin:$PATH"` 或 `source "$HOME/.cargo/env"`
-
-验证：
-
-```sh
-openidea-plugin --help        # 列出 new/build/check/link/unlink/links/keygen/endorse/pack/index/merge
-openidea-plugin check .       # 期望输出 ok
-```
-
-> 注意：子命令不支持 `--help`（会报 `error: unknown option --help`），参数看顶层 `--help`。
->
-> 备用方案：官方另发了一个 Linux x86_64 静态包 `openidea-plugin-linux-x86_64.gz`，没装 Rust 时可在 x86_64 Linux 或 Docker 里跑它，子命令与本手册完全一致。
-
-### Cargo 在本项目里的常用命令
+### Rust / wasm
 
 | 目的 | 命令 |
-|---|---|
-| 看版本 | `cargo --version && rustc --version` |
-| 编译插件 wasm（release） | `cargo build --release --target wasm32-wasip2`，产物 `target/wasm32-wasip2/release/dbin_debug_tools.wasm`，复制为 `dist/plugin.wasm` |
-| 只做类型检查（快） | `cargo check --target wasm32-wasip2` |
-| 格式化 / 静态检查 | `cargo fmt` / `cargo clippy --target wasm32-wasip2` |
-| 清编译缓存 | `cargo clean` |
-| 装 wasm 目标（若提示 target 未安装） | `rustup target add wasm32-wasip2` |
+| --- | --- |
+| 本机单测（MockHost） | `cargo test`（离线加 `--offline --config 'patch."https://github.com/l0ng-ai/openidea".openidea-plugin.path="/tmp/openidea-src/sdk/rust/openidea-plugin"'`） |
+| 编译 release wasm | `cargo build --release --target wasm32-wasip2` 后 `cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm` |
+| 装 wasm 目标 | `rustup target add wasm32-wasip2` |
 
-日常发版不用手动跑上面这些：`openidea-plugin build .` 已经封装了"编译到 `dist/plugin.wasm` + 校验"。
+> 本机拉取 `github.com` git 依赖很慢，推荐离线 + SDK 源码 patch（`/tmp/openidea-src/sdk/rust/openidea-plugin`，v0.1.63，支持 gutter-actions）。`python3 scripts/pack.py --build` 不带离线 patch，网络受限时请手动跑上面的离线 cargo build 再 `python3 scripts/pack.py`。
+
+### 内置 Agent（JDK + Python）
+
+改动了 `tools/agent/src` 下任何 Java 源码后，必须重建 jar 并同步 `src/agent/mod.rs` 中的测试期望哈希：
+
+```sh
+python3 scripts/build_agent.py          # javac --release 8 编译并生成固定时间戳/排序的 assets/dbin-agent.jar
+python3 scripts/build_agent.py --check  # 校验与已提交 jar 字节一致
+shasum -a 256 assets/dbin-agent.jar     # 如哈希变化，更新 src/agent/mod.rs 里 bundled_agent_jar_matches_the_reproducible_build_hash
+# 若改了 AgentEntry.VERSION，还要同步 src/agent/mod.rs 的 BUNDLED_AGENT_VERSION（单测会校验两者一致）
+cargo test --offline --config 'patch."https://github.com/l0ng-ai/openidea".openidea-plugin.path="/tmp/openidea-src/sdk/rust/openidea-plugin"'
+```
+
+### openidea-plugin CLI
+
+`openidea-plugin` 官方只发布 Linux x86_64 二进制（本机 macOS arm64 通过 colima + qemu 运行）：
+
+```sh
+SYS=/Users/dbin/.oi-cli-tmp/x86sysroot
+OI="colima ssh -- sh -c"
+# 在 colima 中通过 qemu 调用（注意 dummy0 占位参数不可省略）：
+colima ssh -- sh -c "cd $PWD && /usr/bin/qemu-x86_64 -L $SYS /Users/dbin/.oi-cli-tmp/openidea-plugin dummy0 check ."
+```
 
 ## 2. 发新版本：按顺序执行
 
 ### 2.1 改版本号与更新说明
 
-1. `plugin.toml`：改 `version = "x.y.z"`，并把本次改动写到 `change-notes` 最前面（格式参考现有：`x.y.z — 改动…<br/>`）。
-2. `Cargo.toml`：`version = "x.y.z"` 与上面保持一致。
-3. 本地先 `openidea-plugin build . && openidea-plugin check .` 自测通过再继续。
+1. `plugin.toml`：改 `version`，把本次改动写到 `change-notes` 最前面（`x.y.z — …<br/>`）。
+2. `Cargo.toml`：`version` 同步。
+3. `README.md` / `settings.schema.json`：同步说明、设置项与权限表（README 的权限表必须列出 `plugin.toml` 全部 5 个 required capabilities，包括 `net:127.0.0.1`）。
+4. 构建 `dist/plugin.wasm` 并确认 `python3 scripts/build_agent.py --check` 通过、`cargo test` 全过。
 
 ### 2.2 构建 + 校验 + 签名打包
 
 ```sh
-openidea-plugin build .                                            # 编译 dist/plugin.wasm 并校验
-openidea-plugin check .                                            # 校验目录：期望 ok
-openidea-plugin pack . --key allen.key --publisher dbin --out "$PKG"
-openidea-plugin check "$PKG"                                       # 校验签名包：期望 ok
-shasum -a 256 "$PKG" | tee /tmp/sha256.txt                         # 记下 SHA-256，下一步和注册表都要用
-unzip -l "$PKG"                                                    # 确认包含 manifest、wasm、webview、README、LICENSE、SIGNATURE.json
+SYS=/Users/dbin/.oi-cli-tmp/x86sysroot
+cargo build --release --target wasm32-wasip2 --offline \
+  --config 'patch."https://github.com/l0ng-ai/openidea".openidea-plugin.path="/tmp/openidea-src/sdk/rust/openidea-plugin"'
+cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
+python3 scripts/pack.py   # 先确认未签名包文件清单只有预期文件（jar 内嵌于 wasm，不单独入包）
+
+colima ssh -- sh -c "cd $PWD && /usr/bin/qemu-x86_64 -L $SYS /Users/dbin/.oi-cli-tmp/openidea-plugin dummy0 check ."
+colima ssh -- sh -c "cd $PWD && /usr/bin/qemu-x86_64 -L $SYS /Users/dbin/.oi-cli-tmp/openidea-plugin dummy0 pack . --key allen.key --publisher dbin --out $PKG"
+colima ssh -- sh -c "cd $PWD && /usr/bin/qemu-x86_64 -L $SYS /Users/dbin/.oi-cli-tmp/openidea-plugin dummy0 check $PKG"
+
+shasum -a 256 "$PKG"
+unzip -l "$PKG"
+python3 -c 'import zipfile; s=zipfile.ZipFile("'$PKG'").read("SIGNATURE.json").decode(); assert "iUmdnTUGfmOdTo/x4Pds3+exx+NUm4oYKIEO/6zH9xo=" in s; print("pubkey ok")'
 ```
 
-`SIGNATURE.json` 里的公钥必须等于第 0 节的发布者公钥，否则说明 `--publisher` 或密钥用错了。
+确认压缩包内只有 `plugin.toml`、`dist/plugin.wasm`、`icons/`、`webview/`、`settings.schema.json`、`README.md`、`LICENSE`、`SIGNATURE.json`；**不含** `allen.key`、`.openidea/`、`.oiplugin` 或第三方 Arthas jar。
 
 ### 2.3 提交源码并打 tag（推到 GitHub）
 
-本地 `origin` 是 Gitee；市场要求公开的 GitHub 仓库，所以推 GitHub 用显式 URL：
+只暂存明确要提交的文件（显式列文件，不要 `git add -A` 把临时文件带上；`allen.key`、`*.oiplugin`、`.openidea/` 已被 `.gitignore` 忽略，但仍需检查 `git status`）：
 
 ```sh
-git status --short                                  # 确认没有 allen.key / *.oiplugin 混进暂存区
-git add -A
-git commit -m "release v${VERSION}"
-git tag "v${VERSION}"
+git status --short
+git add Cargo.toml Cargo.lock plugin.toml settings.schema.json README.md PUBLISHING.md LICENSE \
+  src/ webview/ assets/dbin-agent.jar scripts/build_agent.py tools/agent/
+# 已删除的旧运行时文件（若未 stage）：
+git add -u assets/ scripts/prepare_arthas_runtime.py tools/ExtractArthasCore.java
+git commit -m "release v${VERSION}: ..."
+git tag -a "v${VERSION}" -m "v${VERSION}"
 git push https://github.com/dbin-util/dbin-debug-tools.git HEAD:main
 git push https://github.com/dbin-util/dbin-debug-tools.git "v${VERSION}"
 ```
 
-> 凭据用本机 `~/.git-credentials` 里的 GitHub token（账号 `dbin1573`）。若不想把 tag 同时推到 Gitee，别用 `git push origin --tags`。
+> 本机 `git push` 若遇 HTTP2 framing / 502 代理问题，可改用 GitHub Git Data / Contents REST API（`api.github.com` 直连稳定），并确认远端 commit 与 tag 指向一致、被删文件通过 tree 替换删除。
 
 ### 2.4 建 GitHub Release 并上传签名包
 
-**方式一：网页（最省事）**
+网页：https://github.com/dbin-util/dbin-debug-tools/releases/new ，Tag 选 `v${VERSION}`，上传 `$PKG`。
 
-打开 https://github.com/dbin-util/dbin-debug-tools/releases/new ，Tag 选刚推的 `v${VERSION}`，标题填 `v${VERSION}`，正文写更新说明，把根目录的 `$PKG` 拖进附件区，点 Publish release。
+API（本机推荐，稳定）：
 
-**方式二：API（脚本化）**
+1. `POST https://api.github.com/repos/dbin-util/dbin-debug-tools/releases`（body `{"tag_name":"v${VERSION}","name":"v${VERSION}","body":"..."}`）。
+2. `POST https://uploads.github.com/repos/dbin-util/dbin-debug-tools/releases/<id>/assets?name=${PKG}`（`Content-Type: application/octet-stream`）。
+3. 核对返回 asset 的 `digest`（`sha256:...`）与 `size` 等于本地签名包（比下载重算更快，CI 端 `fetch` 还会再按 SHA-256 实下校验）。
 
-```sh
-export GH_TOKEN=<你的 GitHub PAT，带 repo 权限>
-SHA=$(shasum -a 256 "$PKG" | awk '{print $1}')
-REL_ID=$(curl -s -X POST \
-  -H "Authorization: token $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-  https://api.github.com/repos/dbin-util/dbin-debug-tools/releases \
-  -d "{\"tag_name\":\"v${VERSION}\",\"name\":\"v${VERSION}\",\"body\":\"release v${VERSION}\"}" \
-  | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
-curl -s -X POST \
-  -H "Authorization: token $GH_TOKEN" -H "Content-Type: application/octet-stream" \
-  --data-binary @"$PKG" \
-  "https://uploads.github.com/repos/dbin-util/dbin-debug-tools/releases/${REL_ID}/assets?name=${PKG}"
-```
+### 2.5 更新注册表 PR #1118
 
-上传后回读校验一次：
-
-```sh
-curl -sL -H "Authorization: token $GH_TOKEN" -H "Accept: application/octet-stream" \
-  "https://api.github.com/repos/dbin-util/dbin-debug-tools/releases/assets/<上一步返回的 asset id>" \
-  | shasum -a 256
-# 结果应等于 $SHA
-```
-
-市场 CI 从下面这个固定格式的地址下载包，务必确认能下到：
-
-```
-https://github.com/dbin-util/dbin-debug-tools/releases/download/v${VERSION}/${PKG}
-```
-
-### 2.5 向注册表提交 PR（更新版本条目）
-
-**网页操作（推荐，最不容易出错）**
-
-1. 先同步 fork：打开 https://github.com/dbin-util/openidea-plugins ，若顶部提示 "This branch is behind"，点 **Sync fork → Update branch**。
-2. 打开 fork 里的插件文件：https://github.com/dbin-util/openidea-plugins/blob/main/plugins/dbin.debug-tools.toml ，点右上角铅笔图标 **Edit this file**。
-3. 在 `[[versions]]` 列表**最前面**插入本次新版本块（旧版本保留，供旧版 IDE 使用）。改完后整个文件应形如：
+- 分支：`dbin-util/openidea-plugins` 的 `add-dbin-debug-tools`（PR 作者 `dbin1573`，base `l0ng-ai/openidea-plugins:main`）。
+- 只改 `plugins/dbin.debug-tools.toml` 的 `[[versions]]`（发布期只列当前最新版）：
 
 ```toml
 repository = "https://github.com/dbin-util/dbin-debug-tools"
@@ -150,112 +131,57 @@ suggest = ["pom.xml", "build.gradle", "build.gradle.kts"]
 [[versions]]
 version = "x.y.z"
 package = "https://github.com/dbin-util/dbin-debug-tools/releases/download/vx.y.z/dbin.debug-tools-x.y.z.oiplugin"
-sha256 = "<2.2 步算出的 SHA-256>"
-
-[[versions]]
-version = "0.3.6"
-package = "https://github.com/dbin-util/dbin-debug-tools/releases/download/v0.3.6/dbin.debug-tools-0.3.6.oiplugin"
-sha256 = "63d3ffc1d5e7742217428dc6fde5dfab2e06663846dc8102797a792e4c1dab16"
+sha256 = "<签名包 SHA-256>"
 ```
 
-4. 点 **Commit changes…**，选 **Create a new branch for this commit and start a pull request**，分支名填 `dbin-debug-tools-x.y.z`，点 **Propose changes**。
-5. 在 Comparing changes 页面确认 `base repository: l0ng-ai/openidea-plugins`、`base: main`、`head repository: dbin-util/openidea-plugins`、`compare: dbin-debug-tools-x.y.z`，填标题和正文（见下方模板），点 **Create pull request**。
+`publishers/dbin.toml` 不需要改（公钥 `iUmdnTUGfmOdTo/x4Pds3+exx+NUm4oYKIEO/6zH9xo=` 不变）。
 
-**命令行操作（等效）**
+用 GitHub Contents API `PUT /repos/dbin-util/openidea-plugins/contents/plugins/dbin.debug-tools.toml` 带 `branch: "add-dbin-debug-tools"` 与当前文件 `sha` 提交，避免本地未推送 commit `72247e1` 导致非快进。
 
-```sh
-git clone https://github.com/dbin-util/openidea-plugins.git /tmp/openidea-plugins 2>/dev/null || git -C /tmp/openidea-plugins pull
-cd /tmp/openidea-plugins
-git checkout main && git pull
-git checkout -b "dbin-debug-tools-${VERSION}"
-# 编辑 plugins/dbin.debug-tools.toml，在 [[versions]] 最前面插入新版本块
-git add plugins/dbin.debug-tools.toml
-git commit -m "Update dbin.debug-tools to ${VERSION}"
-git push -u origin "dbin-debug-tools-${VERSION}"
-```
+本地等效跑一遍注册表 CI 再推：
 
-推送后终端会打印创建 PR 的链接；也可以直接打开 https://github.com/l0ng-ai/openidea-plugins/compare/main...dbin-util:dbin-debug-tools-${VERSION} 点 **Create pull request**。
+1. `python3 -m unittest discover -s scripts -q`
+2. 从 `origin/main` 提取 `scripts/.base_registry.py`，运行 `python3 scripts/.base_registry.py validate --base origin/main --author dbin1573`
+3. `python3 scripts/registry.py fetch out --mirror https://github.com/l0ng-ai/openidea-plugins/releases/download/index`（实下 Release 包并核 sha256）
+4. `python3 scripts/registry.py catalog out/catalog.json`
+5. 对 `out/*.oiplugin` 运行 `openidea-plugin check`，并运行 `openidea-plugin index out --out out/index.json`
 
-**PR 正文模板**
+### 2.6 PR 回复与上线
 
-```markdown
-Update dbin.debug-tools to x.y.z
-
-- Package: https://github.com/dbin-util/dbin-debug-tools/releases/download/vx.y.z/dbin.debug-tools-x.y.z.oiplugin
-- SHA-256: `<sha256>`
-- Source: https://github.com/dbin-util/dbin-debug-tools (tag vx.y.z, commit `<sha>`)
-
-Changes:
-- …
-```
-
-`publishers/dbin.toml` **不需要改**（发布者、owner、公钥都没变）：
-
-```toml
-name = "dbin"
-owners = ["dbin1573"]
-keys = ["iUmdnTUGfmOdTo/x4Pds3+exx+NUm4oYKIEO/6zH9xo="]
-revoked-keys = []
-```
-
-> 0.3.6 那次是通过 GitHub API 完成的：fork → 从 main 建分支 `add-dbin-debug-tools` → 用 `PUT /repos/dbin-util/openidea-plugins/contents/...` 写 `publishers/dbin.toml` 和 `plugins/dbin.debug-tools.toml` → `POST /repos/l0ng-ai/openidea-plugins/pulls`（`head: "dbin-util:add-dbin-debug-tools"`, `base: "main"`），得到 PR #1118。
-
-### 2.6 等待上线
-
-1. PR 的 `registry` CI 会下载包、校验 SHA-256、运行 `openidea-plugin check`、用 `publishers/dbin.toml` 的公钥验签。
-2. 维护者合并后，注册表发布 `index.json`；OpenIDEA 定时任务约 1 小时内合入市场 `plugins-index.json`。
-3. 用户在 **Settings › Plugins › Marketplace** 看到并安装；插件设置菜单里 **Rescan Plugins** 可立即刷新。
+在 PR #1118 下逐条对应回复最新评审意见、更新 PR 正文（tag/commit、包 URL、SHA-256、大小、能力说明），观察 `registry` CI。维护者合并后约 1 小时进入市场索引。
 
 ## 3. 密钥管理
 
-- 生成（只在首次或换密钥时）：
+- 私钥只留本机根目录，权限 `600`；`.gitignore` 已用 `*.key` 忽略。绝不把私钥打印到日志或发给任何人。
+- 公钥只该出现在注册表 `publishers/dbin.toml` 的 `keys` 与签名包内的 `SIGNATURE.json`。
+- 更换密钥（轮换）时新公钥放 `keys` 最前，旧公钥移到 `revoked-keys`，并用旧密钥背书新密钥。
 
-```sh
-openidea-plugin keygen allen.key    # 打印 public key: <base64>
-```
+## 4. 版本记录
 
-- 私钥只留在本机项目根目录，权限 `600`，**备份到密码管理器/离线介质**；`.gitignore` 已用 `*.key` 忽略它。
-- 公钥只该出现在两处：注册表 `publishers/dbin.toml` 的 `keys`，以及签名包内的 `SIGNATURE.json`。
-- 更换密钥（轮换）时：新公钥放进 `keys` 最前面，旧公钥移到 `revoked-keys`，并在注册表 PR 里附上旧密钥对新密钥的背书（`openidea-plugin endorse` / `index --previous-key` 生成），否则老用户不会自动信任新密钥。
-
-## 4. 已知的本次记录
-
-### 0.3.8（安全修复版：固定内置完整 Arthas 4.3.6 运行时）
+### 0.3.9（自研 mini-agent 大重构 + 强制会话令牌鉴权）
 
 | 项 | 值 |
 |---|---|
-| 源码提交 | `dbin-util/dbin-debug-tools` `main` → tag `v0.3.8` |
-| 签名包 | `dbin.debug-tools-0.3.8.oiplugin`（15.7 MiB，`openidea-plugin check` 通过） |
-| SHA-256 | `041fabd1abc87f9ff588cd104651db0c439f292730c1e60a817f3796aa61645d` |
-| Release 资产 | https://github.com/dbin-util/dbin-debug-tools/releases/download/v0.3.8/dbin.debug-tools-0.3.8.oiplugin |
-| 修复内容 | 针对 PR #1118 第二轮评审「Pin the Arthas runtime loaded during automatic binding」：内置官方 Maven Central `arthas-packaging-4.3.6-bin.zip` 的完整运行时（core/agent/spy/client 等，全部锁定 SHA-256）并嵌入签名组件；绑定时显式传 `--arthas-home <plugin_dir>/arthas-runtime-4.3.6` 与 `--target-ip 127.0.0.1`，跳过 `arthas-boot` 的远程版本查询与下载分支；core 分两片写入私有目录后用自带 `ExtractArthasCore`（源码在 `tools/`）校验固定 SHA-256 拼接。无外网访问、不读写 `~/.arthas`；109 个单测通过。 |
-| 注册表 PR | https://github.com/l0ng-ai/openidea-plugins/pull/1118 （分支 `add-dbin-debug-tools` 位于 `dbin-util/openidea-plugins`） |
+| 源码提交 | `dbin-util/dbin-debug-tools` tag `v0.3.9`（见 Release 对应 commit） |
+| 内置 Agent | `dbin-agent` 1.0.1，`assets/dbin-agent.jar` 111,030 字节，SHA-256 `531af67bf9143fb3fe713d120808a042b6d03989a49505369c268938afd27d74` |
+| 组件 wasm | `dist/plugin.wasm` 733,210 字节（716 KiB），0.3.8 为 18.58 MB |
+| 签名包 | `dbin.debug-tools-0.3.9.oiplugin` **365,679 字节（357.1 KiB）**（0.3.8 为 16,496,096 字节 / 15.73 MiB） |
+| 签名包 SHA-256 | `e66fd9e09f2dde8784f0a78dadd4e15c11530fe6c8da44465be5a8a22c376a64` |
+| 验证 | Rust 96 单测通过；真实 JVM 鉴权与功能 E2E 通过（无/错令牌 401、非 `/api` 404、GET 405、坏 stdin 令牌拒绝启动、重挂载换令牌后旧令牌 401、有效 stop 不伤目标 JVM）；官方 `check` 通过；`build_agent.py --check` 字节级复现通过 |
+| 修复内容 | 移除第三方 Arthas 运行时与 OGNL；自研 Agent 只监听 `127.0.0.1`、无 telnet、仅 `POST /api`、强制 256 位 Bearer 令牌鉴权（SHA-256 恒定时间比对，令牌经 stdin 传入、不进命令行参数/日志/webview），无版本检查/无外网下载；固定内置 jar 不接受工程配置 JAR |
 
-### 0.3.7（安全修复版，替代被要求修改的 0.3.6；后被第二轮评审要求固定运行时）
+### 0.3.8 / 0.3.7（历史安全修复版，均被后续评审要求继续修改）
 
-| 项 | 值 |
-|---|---|
-| 源码提交 | `dbin-util/dbin-debug-tools` `main` → 见 Release 页对应 tag `v0.3.7` |
-| 签名包 | `dbin.debug-tools-0.3.7.oiplugin` |
-| SHA-256 | `912180294c030d92df19c35244f45403cbcb97d37faf8fa6132123520716f454` |
-| Release 资产 | https://github.com/dbin-util/dbin-debug-tools/releases/download/v0.3.7/dbin.debug-tools-0.3.7.oiplugin |
-| 修复内容 | 移除 `arthasJar` 设置，启动器固定为内置 Arthas 4.3.6（不再允许工程配置指定可执行 JAR） |
-| 注册表 PR | https://github.com/l0ng-ai/openidea-plugins/pull/1118 （分支 `add-dbin-debug-tools` 位于 `dbin-util/openidea-plugins`） |
-
-### 0.3.6 / 0.3.7（已废弃：被安全审查要求修改）
-
-- 0.3.6 被拒原因：`arthasJar` 设置按工程解析，不可信工程可替换插件执行的 JAR。
-- 0.3.7 被拒原因：挂载时未固定 Arthas 运行时，`arthas-boot` 在本地无缓存时会联网查询并下载运行时。
-- 旧版本的 Release 与源码保留在历史上，注册表条目只列最新的 0.3.8。
+- 0.3.7：移除 `arthasJar` 设置（commit `02d0ff0b`）；被指出 `arthas-boot` 未固定运行时会联网下载。
+- 0.3.8：内嵌官方 Arthas 4.3.6 完整运行时并传 `--arthas-home`（commit `e624fde1`，签名包 `041fabd1...a61645d`）；被指出本地 HTTP/telnet 监听无鉴权且 `arthas.checkLatestVersion` 默认开启有外网版本检查 → 促成 0.3.9 自研 mini-agent 重构。
 
 ## 5. 排错
 
 | 症状 | 处理 |
 |---|---|
-| `cargo: command not found` | `export PATH="$HOME/.cargo/bin:$PATH"` 或 `source "$HOME/.cargo/env"` |
-| `error: unknown option --help` | 子命令没有 `--help`，看顶层 `openidea-plugin --help` |
-| `openidea-plugin check` 不 ok | 按输出逐项修：id 要带发布者前缀（`dbin.debug-tools`）、`categories` 合法、图标/README/LICENSE 存在、`[capabilities]` 的 `required` 与 README 说明对应 |
-| 编译 wasm 报 target 缺失 | `rustup target add wasm32-wasip2` |
-| `pack` 报签名/publisher 错误 | `--publisher` 必须是 `dbin`，`--key` 指向 `allen.key`，且其公钥与 `publishers/dbin.toml` 一致 |
-| PR CI 一直 queued | 仓库对首次贡献者需要维护者手动批准工作流，等维护者操作；PR 可先保持 open |
-| `git push` GitHub 被拒 | 确认用的是 `dbin1573` 的凭据（`~/.git-credentials`），推送地址写全 `https://github.com/dbin-util/dbin-debug-tools.git` |
+| `cargo: command not found` | `export PATH="$HOME/.cargo/bin:$PATH"` |
+| cargo 拉 git 超时 | 使用 `--offline` 加 `patch."https://github.com/l0ng-ai/openidea".openidea-plugin.path=...` |
+| `build_agent.py --check` 不一致 | Java 源码改了但没重建 jar，或改了源码导致 jar 哈希变了需同步 Rust 测试常量 |
+| `openidea-plugin check` 不 ok | 确认 `[capabilities].required` 与 README 权限表一致、`publisher` 为 `dbin`、签名公钥与 `publishers/dbin.toml` 一致 |
+| qemu 跑 `openidea-plugin` 参数报错 | 确认 `dummy0` 占位参数已加、`--out` 路径在 colima 可见路径内（仓库根目录下） |
+| 推 GitHub 报 502 / HTTP2 framing | 改用 `api.github.com` REST 提交文件/更新分支/上传 Release 资产 |

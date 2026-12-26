@@ -93,7 +93,7 @@ public class OrderService {
 
 const JPS: &str = "800 /opt/jenkins/jenkins.war --httpPort=7000\n\
 14294 com.dbin.demoboot3.Demoboot3Application -Dspring.output.ansi.enabled=always\n\
-14391 /Users/dbin/project/plugin/arthas-boot.jar\n\
+14391 /Users/dbin/plugin/dbin-agent-1.0.1.jar 14294 8563\n\
 20156 com.demo.DemoApp\n\
 20995 jdk.jcmd/sun.tools.jps.Jps -lvm\n";
 
@@ -101,15 +101,29 @@ fn line_of(src: &str, needle: &str) -> u32 {
     src.lines().position(|l| l.contains(needle)).expect(needle) as u32
 }
 
+thread_local! {
+    static AGENT_TOKENS: std::cell::RefCell<std::collections::HashMap<u16, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static ATTACH_STDINS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn attach_token_for(port: u16) -> Option<String> {
+    AGENT_TOKENS.with(|m| m.borrow().get(&port).cloned())
+}
+
+fn bearer_of(req: &openidea_plugin::HttpRequest) -> Option<&str> {
+    req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Authorization")).and_then(|(_, v)| v.strip_prefix("Bearer "))
+}
+
+fn unauthorized_response() -> HttpResponse {
+    let mut r = json_response(401, r#"{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}"#);
+    r.headers.push(("WWW-Authenticate".to_owned(), "Bearer realm=\"dbin-agent\"".to_owned()));
+    r
+}
+
 fn base_host() -> MockHost {
-    arthas::test_clear_extractor_calls();
-    // mock 的 fs 目录由已声明的 fs.read/fs.write 授权或已有子文件推断：测试里预声明运行时目录授权，
-    // 让模拟提取器写入模拟产物；真实宿主中目录由 Java 校验器在磁盘上创建。
-    let pre = MockHost::install();
-    let runtime_fs_read = format!("fs.read:{}/{}", openidea_plugin::host::fs::plugin_dir().unwrap(), arthas::runtime_dir_name());
-    let mut caps: Vec<&str> = CAPS.to_vec();
-    caps.push(runtime_fs_read.as_str());
-    let host = pre.with_capabilities(&caps);
+    AGENT_TOKENS.with(|m| m.borrow_mut().clear());
+    ATTACH_STDINS.with(|v| v.borrow_mut().clear());
+    let host = MockHost::install().with_capabilities(&CAPS);
     host.set_project_root(Some("/project"));
     host.add_file("pom.xml", POM);
     host.add_file("src/main/resources/application.yml", YML);
@@ -121,7 +135,7 @@ fn base_host() -> MockHost {
 #[test]
 fn project_detection_follows_the_active_profile_and_boot1_context_path() {
     // Spring Boot 1.x 多 profile 布局：端口和 context path 在 application-{profile}.yml 中，
-// profile 在 bootstrap.yml 中选择，主类名为 `*ServerApp` 而不是 `*Application`。
+    // profile 在 bootstrap.yml 中选择，主类名为 `*ServerApp` 而不是 `*Application`。
     let host = MockHost::install().with_capabilities(&CAPS);
     host.set_project_root(Some("/project"));
     host.add_file(
@@ -179,14 +193,18 @@ fn is_attach_java_run(r: &openidea_plugin::mock::ProcessRun) -> bool {
     r.program == "java" && r.args.first().map(String::as_str) == Some("-jar")
 }
 
-fn attach_succeeds(host: &MockHost, already: bool) {
-    host.on_process("java", move |_, _| {
-        let out = if already {
-            "[INFO] Process 14294 already using port 3658\n[INFO] The target process already listen port 3658, skip attach.\n"
-        } else {
-            "[INFO] Try to attach process 14294\n[INFO] Attach process 14294 success.\n"
-        };
-        Ok(ProcessOutput { status: Some(0), stdout: out.to_owned(), stderr: String::new() })
+fn attach_succeeds(host: &MockHost) {
+    host.on_process("java", |args, stdin| {
+        let token = stdin.unwrap_or("").to_owned();
+        let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(8563);
+        assert!(args.iter().all(|a| !a.contains(&token)), "token must not appear in java argv");
+        ATTACH_STDINS.with(|v| v.borrow_mut().push(token.clone()));
+        AGENT_TOKENS.with(|m| { m.borrow_mut().insert(port, token); });
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: format!("dbin-agent attached to pid {} on 127.0.0.1:{}\n", args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default()),
+            stderr: String::new(),
+        })
     });
 }
 
@@ -198,32 +216,41 @@ fn json_response(status: u16, body: &str) -> HttpResponse {
     }
 }
 
-/// 响应 Arthas HTTP API（version / stop / 自定义 ognl 结果）
-/// 以及 :8080 上的示例应用。
-fn network(host: &MockHost, on_command: impl Fn(&str) -> Option<String> + 'static) {
+fn agent_ok(extra: Value) -> Value {
+    let mut out = json!({ "state": "SUCCEEDED" });
+    if let (Some(dst), Some(src)) = (out.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// 响应内置 Agent 的 JSON API（version / stop / springProperty / jacksonReady / invoke）
+/// 以及 :8080 上的示例应用。`on_action` 可针对特定请求返回自定义 JSON 响应。
+fn network(host: &MockHost, on_action: impl Fn(&Value) -> Option<Value> + 'static) {
     host.on_fetch(move |req| {
-        if req.url == "http://127.0.0.1:8563/api" {
-            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).to_string();
-            let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            let command = payload["command"].as_str().unwrap_or("").to_owned();
-            let reply = if command == "version" {
-                json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                    { "type": "version", "version": "4.3.6" }, { "statusCode": 0, "type": "status" }
-                ]}})
-            } else if command == "stop" {
-                json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                    { "statusCode": 0, "type": "status" }
-                ]}})
-            } else if let Some(reply) = on_command(&command) {
-                return Ok(json_response(200, &reply));
-            } else if command.contains("getEnvironment().getProperty(") {
-                json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                    { "type": "vmtool", "value": "null" }, { "statusCode": 0, "type": "status" }
-                ]}})
-            } else {
-                json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                    { "type": "ognl", "value": "@String[hi bob 7]" }, { "statusCode": 0, "type": "status" }
-                ]}})
+        if req.url == "http://127.0.0.1:8563/api" || req.url == "http://127.0.0.1:8564/api" {
+            let port: u16 = if req.url.contains(":8564") { 8564 } else { 8563 };
+            let Some(expected) = attach_token_for(port) else {
+                return Err(Error::Failed("connection refused".into()));
+            };
+            let bearer = bearer_of(req).unwrap_or("");
+            if expected != bearer {
+                return Ok(unauthorized_response());
+            }
+            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+            if let Some(reply) = on_action(&payload) {
+                return Ok(json_response(200, &reply.to_string()));
+            }
+            let reply = match payload["action"].as_str().unwrap_or("") {
+                // 默认不报告具体 PID（模拟归属未知的监听会话）；需要指定归属的用例通过 on_action 覆盖 version。
+                "version" => agent_ok(json!({ "agent": "dbin-agent", "version": "1.0.1" })),
+                "stop" => agent_ok(json!({})),
+                "springProperty" => agent_ok(json!({ "value": null })),
+                "jacksonReady" => agent_ok(json!({ "ready": false })),
+                "invoke" => agent_ok(json!({ "value": "hi bob 7" })),
+                other => json!({ "state": "FAILED", "message": format!("unexpected action {other}") }),
             };
             return Ok(json_response(200, &reply.to_string()));
         }
@@ -241,14 +268,19 @@ fn send(plugin: &mut DbinDebugTools, host: &MockHost, message: Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-fn api_commands(host: &MockHost) -> Vec<String> {
+/// 所有发往内置 Agent `/api` 的请求体（已解析为 JSON）。
+fn api_requests(host: &MockHost) -> Vec<Value> {
     host.requests()
         .iter()
         .filter(|r| r.url.ends_with("/api"))
-        .filter_map(|r| {
-            let raw = String::from_utf8_lossy(r.body.as_deref()?).to_string();
-            serde_json::from_str::<Value>(&raw).ok().and_then(|v| v["command"].as_str().map(str::to_owned))
-        })
+        .filter_map(|r| serde_json::from_slice(r.body.as_deref()?).ok())
+        .collect()
+}
+
+fn api_actions(host: &MockHost) -> Vec<String> {
+    api_requests(host)
+        .iter()
+        .filter_map(|v| v["action"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -278,7 +310,6 @@ fn catalog_lists_endpoints_with_the_caret_method_focused() {
     assert_eq!(methods[0]["template"], "{\n  \"userId\": \"1\",\n  \"roleId\": \"1\"\n}");
     assert_eq!(methods[1]["label"], "GET /javabeat/{regexp1:[a-z-]+}");
     assert_eq!(methods[1]["template"], "{\n  \"regexp1\": \"abc\"\n}");
-    // 工程信号会送达页面：构建名、主类、端口。
     assert_eq!(msg["project"]["name"], "demoboot3");
     assert_eq!(msg["project"]["mainClass"], "com.dbin.demoboot3.Demoboot3Application");
     assert_eq!(msg["project"]["port"], 8080);
@@ -292,8 +323,6 @@ fn catalog_lists_endpoints_with_the_caret_method_focused() {
 fn catalog_reports_a_missing_editor_instead_of_failing() {
     let host = base_host();
     host.set_project_root(None);
-    // 在没有编辑器的情况下重新安装：MockHost 没有「关闭编辑器」，
-// 所以要获得空编辑器只能新建 mock。
     let bare = MockHost::install().with_capabilities(&CAPS);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &bare, json!({"type": "refresh"}));
@@ -325,11 +354,9 @@ fn preview_builds_the_get_request_without_sending_anything() {
     assert_eq!(reply["consumed"][2]["place"], "query");
     assert!(host.requests().is_empty(), "preview must not touch the network");
 
-    // 非法 JSON 作为预览错误返回，而不是 panic 或发起请求。
     let reply = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{bad", "port": 8080}));
     assert_eq!(reply["ok"], false);
     assert!(reply["error"].as_str().unwrap().contains("JSON"));
-    // 缺失路径变量会给出解释。
     let reply = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"userId\":1}", "port": 8080}));
     assert_eq!(reply["ok"], false);
     assert!(reply["error"].as_str().unwrap().contains("roleId"));
@@ -365,7 +392,6 @@ fn invoke_reports_an_unreachable_application_without_crashing() {
     let host = base_host();
     host.set_setting("httpPort", "8563");
     let mut plugin = DbinDebugTools::default();
-    // mock 中 :8080 没有服务监听 → fetch 失败。
     let reply = send(
         &mut plugin,
         &host,
@@ -379,7 +405,7 @@ fn invoke_reports_an_unreachable_application_without_crashing() {
 #[test]
 fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
@@ -400,52 +426,43 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     assert_eq!(target["reason"], "主类匹配");
     assert_eq!(list.iter().find(|p| p["pid"] == "20156").unwrap()["matched"], false);
 
-    // 先 jps -lvm，再 java -jar ... --attach-only，然后 API 探测。
+    // 先 jps -lvm，再 java -jar <私有目录>/dbin-agent-1.0.1.jar <pid> <httpPort>，然后 JSON API 探测。
     let runs = host.process_runs();
     assert_eq!(runs[0].program, "jps");
     assert_eq!(runs[0].args, ["-lvm"]);
-    let java = runs.iter().find(|r| is_attach_java_run(r)).unwrap();
-    // 内置 Arthas 启动器会写入插件数据目录，
-// 并以绝对路径传给 java。
+    let java_runs: Vec<_> = runs.iter().filter(|r| r.program == "java").collect();
+    assert_eq!(java_runs.len(), 1, "no extractor or extra java processes: {runs:?}");
+    let java = java_runs[0];
     assert_eq!(java.args[0], "-jar");
-    assert!(
-        java.args[1].ends_with(&format!("/{}", arthas::bundled_jar_name())),
-        "unexpected jar path {}",
-        java.args[1]
-    );
-    // 挂载必须显式指定内置运行时目录与回环监听地址，防止 arthas-boot 联网下载远程版本。
+    assert!(java.args[1].ends_with(&format!("/{}", agent::bundled_jar_name())), "unexpected jar path {}", java.args[1]);
     assert_eq!(java.args[2], "14294");
-    assert_eq!(java.args[3], "--arthas-home");
-    let runtime_home = &java.args[4];
-    assert!(runtime_home.ends_with(&format!("/{}", arthas::runtime_dir_name())), "{runtime_home}");
-    assert!(runtime_home.contains("arthas-runtime-4.3.6"), "{runtime_home}");
-    assert_eq!(
-        java.args[5..],
-        ["--target-ip", "127.0.0.1", "--telnet-port", "3658", "--http-port", "8563", "--attach-only"]
-    );
-    assert!(!java.args.iter().any(|a| a == "--use-version" || a == "--repo-mirror" || a.contains("aliyun")));
-    // 运行时提取工具调用在插件私有目录执行，参数全部来自固定常量与私有目录。
-    let extract_calls = arthas::test_extractor_calls();
-    assert!(!extract_calls.is_empty());
-    for ec in &extract_calls {
-        assert_eq!(ec[0], "-cp");
-        assert_eq!(ec[2], "ExtractArthasCore");
-        assert_eq!(ec[6], arthas::BUNDLED_CORE_SHA256);
-        for p in [&ec[1], &ec[3], &ec[4], &ec[5]] {
-            assert!(!p.starts_with("/project"), "extractor path must not be project-scoped: {p}");
-        }
-    }
-    // 探测会检查配置的端口（version），并询问该端口属于哪个 JVM，
-// 然后才把它当作已有会话。
-    let commands = api_commands(&host);
-    assert!(commands.iter().any(|c| c == "version"));
-    assert!(commands.iter().any(|c| c.starts_with("ognl '@java.lang.management.ManagementFactory@getRuntimeMXBean().getName()'")));
+    assert_eq!(java.args[3], "8563");
+    assert_eq!(java.args.len(), 4);
+    assert!(!java.args.iter().any(|a| a.contains("arthas") || a.contains("ExtractArthasCore") || a == "--http-port"));
+    let stdin_token = ATTACH_STDINS.with(|v| v.borrow().last().cloned()).expect("token passed on stdin");
+    assert_eq!(stdin_token.len(), 64);
+    assert!(!reply.to_string().contains(&stdin_token), "session token must never be sent to the webview");
+    let dummy_auth = format!("Bearer {}", "0".repeat(64));
+    assert!(host.requests().iter().filter(|r| r.url.ends_with(":8563/api")).all(|r| {
+        r.headers.iter().any(|(k, v)| k == "Authorization" && (v == &format!("Bearer {stdin_token}") || v == &dummy_auth))
+    }), "every agent API request carries Bearer auth (only pre-attach port probe uses dummy token)");
+    assert!(host.requests().iter().all(|r| {
+        !r.url.contains(&stdin_token) && !String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains(&stdin_token)
+    }), "session token only ever travels in the Authorization header");
+
+    // Agent 释放路径在插件私有目录下，不落在工程目录内。
+    let plugin_dir = openidea_plugin::host::fs::plugin_dir().unwrap();
+    assert!(java.args[1].starts_with(&format!("{plugin_dir}/")), "{}", java.args[1]);
+    assert_eq!(openidea_plugin::host::fs::stat(&java.args[1]).unwrap().size, std::fs::metadata("assets/dbin-agent.jar").unwrap().len());
+    let actions = api_actions(&host);
+    assert!(actions.iter().any(|a| a == "version"));
+    assert!(actions.iter().any(|a| a == "springProperty"));
 }
 
 #[test]
 fn jvm_argument_port_overrides_the_project_config() {
     let host = host_with_jps("14294 com.dbin.demoboot3.Demoboot3Application -Dserver.port=18081 -Dserver.servlet.context-path=/v2\n");
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
@@ -458,39 +475,25 @@ fn jvm_argument_port_overrides_the_project_config() {
 }
 
 #[test]
-fn refreshing_does_not_rebind_and_unbinding_stops_only_our_agent() {
+fn refreshing_does_not_rebind_and_unbinding_stops_our_agent() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
     assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
     assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1, "no second attach");
-    assert!(api_commands(&host).iter().all(|c| c != "stop"));
+    assert!(api_actions(&host).iter().all(|c| c != "stop"));
 
     let reply = send(&mut plugin, &host, json!({"type": "unbind"}));
     assert_eq!(reply["type"], "bound");
     assert_eq!(reply["bound"], Value::Null);
-    assert!(api_commands(&host).iter().any(|c| c == "stop"));
+    assert!(api_actions(&host).iter().any(|c| c == "stop"));
 
     // 用户刚解绑后，同一个 PID 不会立刻再次自动绑定。
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["bound"], Value::Null);
     assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
-}
-
-#[test]
-fn unbinding_leaves_a_users_own_arthas_session_running() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, true); // arthas-boot 提示：已在监听，跳过 attach
-    network(&host, |_| None);
-    let mut plugin = DbinDebugTools::default();
-    let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
-    assert_eq!(reply["bound"]["attachedByUs"], false);
-    let reply = send(&mut plugin, &host, json!({"type": "unbind"}));
-    assert_eq!(reply["bound"], Value::Null);
-    assert!(api_commands(&host).iter().all(|c| c != "stop"), "never stop an agent we did not start");
 }
 
 #[test]
@@ -506,7 +509,7 @@ fn binding_rejects_bad_pids_and_reports_attach_failures() {
     assert!(host.process_runs().is_empty(), "a bad pid never reaches java");
 
     host.on_process("java", |_, _| {
-        Ok(ProcessOutput { status: Some(1), stdout: "[ERROR] attach failed: not permitted\n".into(), stderr: String::new() })
+        Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "java.io.IOException: attach failed: not permitted\n".into() })
     });
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "20156", "app": "com.demo.DemoApp"}));
     assert_eq!(reply["ok"], false);
@@ -525,7 +528,6 @@ fn unknown_targets_auto_bind_nothing_and_report_when_jps_is_denied() {
     assert_eq!(reply["list"].as_array().unwrap().len(), 1);
     assert!(host.process_runs().iter().all(|r| r.program != "java"));
 
-    // 没有 process:jps 权限时列表为空并显示原因。
     let host2 = MockHost::install().with_capabilities(&["editor.read", "project.read"]);
     let mut plugin2 = DbinDebugTools::default();
     let reply = send(&mut plugin2, &host2, json!({"type": "targets"}));
@@ -534,20 +536,17 @@ fn unknown_targets_auto_bind_nothing_and_report_when_jps_is_denied() {
 }
 
 #[test]
-fn ognl_methods_run_inside_the_bound_jvm_through_the_arthas_api() {
+fn jvm_methods_run_inside_the_bound_jvm_through_structured_agent_api() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.starts_with("vmtool") && command.contains("greet") {
-            Some(json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "vmtool", "value": "@String[hi bob 7]" }, { "statusCode": 0, "type": "status" }
-            ]}}).to_string())
-        } else if command.starts_with("ognl") {
-            Some(json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "ognl", "value": "@Integer[3]" }, { "statusCode": 0, "type": "status" }
-            ]}}).to_string())
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] != "invoke" {
+            return None;
+        }
+        if payload["isStatic"] == true {
+            Some(agent_ok(json!({ "value": "3" })))
         } else {
-            None
+            Some(agent_ok(json!({ "value": "hi bob 7" })))
         }
     });
     host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
@@ -557,7 +556,7 @@ fn ognl_methods_run_inside_the_bound_jvm_through_the_arthas_api() {
     let catalog = send(&mut plugin, &host, json!({"type": "refresh"}));
     let methods = catalog["methods"].as_array().unwrap();
     assert_eq!(methods.len(), 2);
-    assert_eq!(methods[0]["mode"], "ognl");
+    assert_eq!(methods[0]["mode"], "jvm");
     assert_eq!(methods[0]["static"], false);
     assert_eq!(methods[0]["label"], "greetService.greet(String, int)");
     assert_eq!(methods[0]["template"], "{\n  \"name\": \"\",\n  \"age\": 0\n}");
@@ -565,48 +564,53 @@ fn ognl_methods_run_inside_the_bound_jvm_through_the_arthas_api() {
 
     let preview = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"name\":\"bob\",\"age\":7}"}));
     assert_eq!(preview["ok"], true);
-    assert_eq!(preview["mode"], "ognl");
-    assert_eq!(
-        preview["command"],
-        r#"vmtool --action getInstances --className com.demo.svc.GreetService --limit 1 --express 'instances[0].greet("bob", 7)'"#
-    );
+    assert_eq!(preview["mode"], "jvm");
+    assert_eq!(preview["command"], r#"com.demo.svc.GreetService.greet("bob", 7)"#);
+    assert!(host.requests().iter().filter(|r| r.url.ends_with("/api")).all(|r| {
+        !String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("ognl")
+    }), "no OGNL sent");
 
     let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], true);
-    assert_eq!(result["mode"], "ognl");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["mode"], "jvm");
     assert_eq!(result["display"], "hi bob 7");
-    assert_eq!(result["value"], "@String[hi bob 7]");
+    assert_eq!(result["value"], "hi bob 7");
 
     let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 1, "params": "{\"a\":1,\"b\":2}"}));
     assert_eq!(result["ok"], true);
     assert_eq!(result["display"], "3");
-    let commands = api_commands(&host);
-    assert!(commands.iter().any(|c| c == r#"vmtool --action getInstances --className com.demo.svc.GreetService --limit 1 --express 'instances[0].greet("bob", 7)'"#));
-    assert!(commands.iter().any(|c| c == "ognl '@com.demo.svc.GreetService@add(1, 2)'"));
+
+    let invokes: Vec<Value> = api_requests(&host).into_iter().filter(|v| v["action"] == "invoke").collect();
+    assert_eq!(invokes.len(), 2);
+    assert_eq!(invokes[0]["className"], "com.demo.svc.GreetService");
+    assert_eq!(invokes[0]["method"], "greet");
+    assert_eq!(invokes[0]["beanName"], "greetService");
+    assert_eq!(invokes[0]["isStatic"], false);
+    assert_eq!(invokes[0]["args"], json!(["bob", 7]));
+    assert_eq!(invokes[1]["isStatic"], true);
+    assert_eq!(invokes[1]["args"], json!([1, 2]));
 }
 
 #[test]
-fn ognl_invocation_without_a_bound_process_explains_what_is_missing() {
+fn jvm_invocation_without_a_bound_process_explains_what_is_missing() {
     let host = base_host();
     host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "params": "{\"name\":\"a\",\"age\":1}"}));
     assert_eq!(reply["ok"], false);
-    assert_eq!(reply["mode"], "ognl");
+    assert_eq!(reply["mode"], "jvm");
     assert!(reply["error"].as_str().unwrap().contains("绑定"), "{}", reply["error"]);
     assert!(host.requests().is_empty());
 }
 
 #[test]
-fn arthas_errors_are_reported_verbatim() {
+fn agent_errors_are_reported_verbatim_and_business_errors_are_not_retried() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.starts_with("vmtool") || command.starts_with("ognl '") {
-            Some(json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "status", "statusCode": -1, "message": "Can not find class by class name: com.demo.svc.GreetService." }
-            ]}}).to_string())
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            Some(json!({ "state": "FAILED", "message": "目标方法执行抛出异常：java.lang.IllegalStateException: intentional-boom" }))
         } else {
             None
         }
@@ -614,10 +618,34 @@ fn arthas_errors_are_reported_verbatim() {
     host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
     let mut plugin = DbinDebugTools::default();
     send(&mut plugin, &host, json!({"type": "targets"}));
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "params": "{\"name\":\"a\",\"age\":1}"}));
+    let before = api_requests(&host).into_iter().filter(|v| v["action"] == "invoke").count();
+    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "jvm", "params": "{\"name\":\"a\",\"age\":1}"}));
     assert_eq!(result["ok"], false);
-    assert!(result["error"].as_str().unwrap().contains("Can not find class"), "{}", result["error"]);
-    assert!(result["command"].as_str().unwrap().starts_with("vmtool"));
+    assert!(result["error"].as_str().unwrap().contains("intentional-boom"), "{}", result["error"]);
+    assert!(result["command"].as_str().unwrap().starts_with("com.demo.svc.GreetService.greet("));
+    assert!(result.get("via").is_none());
+    let after = api_requests(&host).into_iter().filter(|v| v["action"] == "invoke").count();
+    assert_eq!(after - before, 1, "business exception must not trigger extra invocations");
+}
+
+#[test]
+fn jvm_call_reports_instance_source_via_from_agent() {
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            Some(agent_ok(json!({ "value": "fresh instance", "via": "newInstance" })))
+        } else {
+            None
+        }
+    });
+    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
+    let mut plugin = DbinDebugTools::default();
+    send(&mut plugin, &host, json!({"type": "targets"}));
+    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "jvm", "params": "{\"name\":\"bob\",\"age\":7}"}));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["display"], "fresh instance");
+    assert_eq!(result["via"], "newInstance");
 }
 
 #[test]
@@ -629,7 +657,6 @@ fn app_port_setting_and_page_port_override_project_config() {
     assert_eq!(catalog["settings"]["appPort"], 18090);
     let preview = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"userId\":1,\"roleId\":2}"}));
     assert_eq!(preview["url"], "http://127.0.0.1:18090/user/1/roles/2");
-    // 消息中显式指定的端口（面板输入）优先级最高。
     let preview = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"userId\":1,\"roleId\":2}", "port": 9999}));
     assert_eq!(preview["url"], "http://127.0.0.1:9999/user/1/roles/2");
 }
@@ -665,7 +692,7 @@ fn the_menu_command_outside_a_method_is_an_error_and_open_shows_the_view() {
 #[test]
 fn the_bind_command_scans_and_attaches_and_garbage_is_ignored() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     plugin.run_command("dbin-debug-tools.bind", &host.invocation(), None).unwrap();
@@ -684,7 +711,7 @@ fn the_bind_command_scans_and_attaches_and_garbage_is_ignored() {
 #[test]
 fn manual_bind_accepts_a_pid_that_jps_does_not_list() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "30001", "manual": true}));
@@ -698,18 +725,15 @@ fn manual_bind_accepts_a_pid_that_jps_does_not_list() {
     assert!(reply["message"].as_str().unwrap().contains("30001"));
     let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).unwrap();
     assert_eq!(java.args[2], "30001");
-    // 列表仍显示扫描到的进程，但没有标记为已绑定。
     let list = reply["list"].as_array().unwrap();
     assert!(list.iter().all(|t| t["bound"] == false));
 }
 
 #[test]
 fn manual_bind_works_even_when_jps_is_denied() {
-    let pre = MockHost::install();
-    let runtime_fs_read = format!("fs.read:{}/{}", openidea_plugin::host::fs::plugin_dir().unwrap(), arthas::runtime_dir_name());
-    let host = pre.with_capabilities(&["editor.read", "process:java", "net:127.0.0.1", runtime_fs_read.as_str()]);
+    let host = MockHost::install().with_capabilities(&["editor.read", "process:java", "net:127.0.0.1"]);
     host.set_project_root(Some("/project"));
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "com.demo.App", "manual": true}));
@@ -733,8 +757,7 @@ fn failed_auto_bind_is_retried_on_the_next_scan() {
     assert_eq!(first["notice"]["ok"], false);
     assert!(first["notice"]["text"].as_str().unwrap().contains("14294"));
 
-    // JVM 现在已就绪：下次扫描会再次尝试同一个 PID。
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     let second = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(second["bound"]["pid"], "14294");
     assert_eq!(second["notice"]["ok"], true);
@@ -762,47 +785,34 @@ fn preview_and_result_echo_the_tab_and_method_id() {
 }
 
 #[test]
-fn arthas_jar_setting_is_ignored_and_bundled_launcher_is_always_used() {
+fn custom_jar_setting_is_ignored_and_bundled_agent_is_always_used() {
     let host = host_with_jps(JPS);
-    // 工程配置里即使写了自定义 JAR，也不能影响实际执行的启动器。
+    // 工程配置里即使写了自定义 JAR 设置，也不能影响实际执行的 Agent。
     host.set_setting("arthasJar", "\"/opt/arthas/arthas-boot.jar\"");
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert!(reply["settings"].get("arthasJar").is_none());
     let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).unwrap();
-    assert!(
-        java.args[1].ends_with(&format!("/{}", arthas::bundled_jar_name())),
-        "unexpected launcher: {}",
-        java.args[1]
-    );
-    assert_ne!(java.args[1], "/opt/arthas/arthas-boot.jar");
-}
-
-
-fn arthas_ok(value: &str) -> String {
-    json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-        { "type": "vmtool", "value": value }, { "statusCode": 0, "type": "status" }
-    ]}}).to_string()
-}
-
-fn arthas_fail(message: &str) -> String {
-    json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-        { "type": "status", "statusCode": -1, "message": message }
-    ]}}).to_string()
+    assert!(java.args[1].ends_with(&format!("/{}", agent::bundled_jar_name())), "unexpected launcher: {}", java.args[1]);
 }
 
 #[test]
-fn controller_mappings_can_be_called_through_arthas_from_the_arthas_tab() {
+fn controller_mappings_can_be_called_in_process_from_the_jvm_tab() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |_| None);
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            Some(agent_ok(json!({ "value": "User Id : 7 Role Id : 9" })))
+        } else {
+            None
+        }
+    });
     let mut plugin = DbinDebugTools::default();
     assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
 
-    // 同一方法、不同 Tab → 使用不同的调用模式。
     let html = send(
         &mut plugin,
         &host,
@@ -814,182 +824,38 @@ fn controller_mappings_can_be_called_through_arthas_from_the_arthas_tab() {
     let preview = send(
         &mut plugin,
         &host,
-        json!({"type": "preview", "method": 0, "tab": "arthas", "params": "{\"userId\":\"7\",\"roleId\":\"9\"}"}),
+        json!({"type": "preview", "method": 0, "tab": "jvm", "params": "{\"userId\":\"7\",\"roleId\":\"9\"}"}),
     );
     assert_eq!(preview["ok"], true);
-    assert_eq!(preview["mode"], "ognl");
+    assert_eq!(preview["mode"], "jvm");
     assert_eq!(
         preview["command"],
-        r#"vmtool --action getInstances --className com.dbin.demoboot3.demos.web.PathVariableController --limit 1 --express 'instances[0].getLogin("7", "9")'"#
+        r#"com.dbin.demoboot3.demos.web.PathVariableController.getLogin("7", "9")"#
     );
 
-    // 从 Arthas Tab 调用必须访问 Arthas API，绝不能访问 :8080。
+    // 从进程内调用 Tab 调用必须访问 Agent API，绝不能访问 :8080。
     let result = send(
         &mut plugin,
         &host,
-        json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"userId\":\"7\",\"roleId\":\"9\"}"}),
+        json!({"type": "invoke", "method": 0, "tab": "jvm", "params": "{\"userId\":\"7\",\"roleId\":\"9\"}"}),
     );
-    assert_eq!(result["ok"], true);
-    assert_eq!(result["mode"], "ognl");
-    assert_eq!(result["tab"], "arthas");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["mode"], "jvm");
+    assert_eq!(result["tab"], "jvm");
+    assert_eq!(result["display"], "User Id : 7 Role Id : 9");
     assert!(host.requests().iter().all(|r| !r.url.starts_with("http://127.0.0.1:8080")), "no HTTP call to the app");
 
-    // 方法列表也为映射方法提供 OGNL 模板。
     let catalog = send(&mut plugin, &host, json!({"type": "refresh"}));
-    assert_eq!(catalog["methods"][0]["ognlTemplate"], "{\n  \"userId\": \"1\",\n  \"roleId\": \"1\"\n}");
+    assert_eq!(catalog["methods"][0]["jvmTemplate"], "{\n  \"userId\": \"1\",\n  \"roleId\": \"1\"\n}");
 }
 
 #[test]
-fn missing_class_or_empty_instances_fall_back_to_the_spring_context_bean() {
+fn rebinding_same_live_pid_reuses_session_without_reattaching() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("org.springframework.context.ApplicationContext") {
-            Some(arthas_ok("@String[from spring bean]"))
-        } else if command.contains("className com.demo.svc.GreetService") {
-            Some(arthas_fail("Can not find class by class name: com.demo.svc.GreetService."))
-        } else {
-            None
-        }
-    });
-    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
-    let mut plugin = DbinDebugTools::default();
-    send(&mut plugin, &host, json!({"type": "targets"}));
-
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["display"], "from spring bean");
-    assert_eq!(result["via"], "springBean");
-    assert!(result.get("viaSpring").is_none());
-    assert!(result["command"].as_str().unwrap().contains("ApplicationContext"));
-    assert!(result["command"].as_str().unwrap().contains(r#"getBean("greetService")"#));
-    let commands = api_commands(&host);
-    assert!(commands.iter().any(|c| c.contains("ApplicationContext") && c.contains(r#"getBean("greetService")"#)));
-}
-
-#[test]
-fn empty_instance_array_triggers_the_spring_fallback() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("className com.demo.svc.GreetService") {
-            if command.contains("--express") {
-                Some(arthas_fail("Failed to execute ognl, exception message: java.lang.ArrayIndexOutOfBoundsException, please check $HOME/logs/arthas/arthas.log for more details."))
-            } else {
-                Some(arthas_ok("@GreetService[][isEmpty=true;size=0]"))
-            }
-        } else if command.contains("ApplicationContext") {
-            Some(arthas_ok("@String[from context]"))
-        } else {
-            None
-        }
-    });
-    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
-    let mut plugin = DbinDebugTools::default();
-    send(&mut plugin, &host, json!({"type": "targets"}));
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["display"], "from context");
-    assert_eq!(result["via"], "springBean");
-}
-
-#[test]
-fn non_spring_class_falls_back_to_a_fresh_instance() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("className com.demo.svc.GreetService") {
-            Some(arthas_fail("Can not find class by class name: com.demo.svc.GreetService."))
-        } else if command.contains("createBean(") {
-            Some(arthas_ok("@String[fresh instance]"))
-        } else if command.contains("ApplicationContext") {
-            Some(arthas_fail("No qualifying bean of type 'com.demo.svc.GreetService' available"))
-        } else {
-            None
-        }
-    });
-    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
-    let mut plugin = DbinDebugTools::default();
-    send(&mut plugin, &host, json!({"type": "targets"}));
-
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["display"], "fresh instance");
-    assert_eq!(result["via"], "newInstance");
-    let command = result["command"].as_str().unwrap();
-    assert!(command.contains("getAutowireCapableBeanFactory().createBean("), "{command}");
-    assert!(command.contains(r#"@java.lang.Class@forName("com.demo.svc.GreetService", true, #c.getClassLoader())"#), "{command}");
-    assert!(command.ends_with(r#".greet("bob", 7))'"#), "{command}");
-    let commands = api_commands(&host);
-    let bean_attempts = commands.iter().filter(|c| c.contains("getBean(")).count();
-    assert_eq!(bean_attempts, 2, "name + type bean lookups before constructing: {commands:?}");
-}
-
-#[test]
-fn all_fallbacks_failing_explains_what_was_tried() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("className com.demo.svc.GreetService") {
-            Some(arthas_fail("Can not find class by class name: com.demo.svc.GreetService."))
-        } else if command.contains("createBean(") {
-            Some(arthas_fail("BeanInstantiationException: no default constructor"))
-        } else if command.contains("ApplicationContext") {
-            Some(arthas_fail("No qualifying bean of type 'com.demo.svc.GreetService' available"))
-        } else if command.starts_with("ognl '") {
-            Some(arthas_fail("java.lang.InstantiationException: no default constructor"))
-        } else {
-            None
-        }
-    });
-    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
-    let mut plugin = DbinDebugTools::default();
-    send(&mut plugin, &host, json!({"type": "targets"}));
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], false);
-    let error = result["error"].as_str().unwrap();
-    assert!(error.contains("Can not find class by class name"), "{error}");
-    assert!(error.contains("新建实例"), "{error}");
-    assert!(error.contains("no default constructor"), "{error}");
-    assert!(result.get("via").is_none());
-}
-
-#[test]
-fn method_exception_with_live_instances_is_not_retried_through_spring() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("className com.demo.svc.GreetService") {
-            if command.contains("--express") {
-                Some(arthas_fail("Failed to execute ognl, exception message: java.lang.ArrayIndexOutOfBoundsException: Index 5 out of bounds for length 2"))
-            } else {
-                Some(arthas_ok("@GreetService[][isEmpty=false;size=1]"))
-            }
-        } else {
-            None
-        }
-    });
-    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
-    let mut plugin = DbinDebugTools::default();
-    send(&mut plugin, &host, json!({"type": "targets"}));
-    let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "tab": "arthas", "params": "{\"name\":\"bob\",\"age\":7}"}));
-    assert_eq!(result["ok"], false);
-    assert!(result["error"].as_str().unwrap().contains("Index 5"), "{}", result["error"]);
-    assert!(
-        api_commands(&host).iter().all(|c| !(c.contains("ApplicationContext") && c.contains("getBean("))),
-        "must not re-invoke via Spring"
-    );
-}
-
-#[test]
-fn binding_a_process_with_our_arthas_port_takes_the_session_over() {
-    let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("getRuntimeMXBean") {
-            Some(json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "ognl", "value": "@String[14294@host]" }, { "statusCode": 0, "type": "status" }
-            ]}}).to_string())
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "version" {
+            Some(agent_ok(json!({ "agent": "dbin-agent", "pid": 14294, "runtimeName": "14294@host" })))
         } else {
             None
         }
@@ -998,58 +864,65 @@ fn binding_a_process_with_our_arthas_port_takes_the_session_over() {
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "com.dbin.demoboot3.Demoboot3Application"}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["bound"]["attachedByUs"], true);
-    assert_eq!(reply["bound"]["tookOver"], true);
-    assert!(reply["message"].as_str().unwrap().contains("抢占"), "{}", reply["message"]);
-    let commands = api_commands(&host);
-    assert!(commands.iter().any(|c| c == "stop"), "old session must be stopped");
-    let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).expect("fresh attach");
-    assert_eq!(java.args[2], "14294");
+    let reply2 = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "com.dbin.demoboot3.Demoboot3Application"}));
+    assert_eq!(reply2["ok"], true, "{reply2}");
+    assert_eq!(host.process_runs().into_iter().filter(|r| is_attach_java_run(r)).count(), 1, "no second attach");
+    assert_eq!(ATTACH_STDINS.with(|v| v.borrow().len()), 1);
+    assert!(api_actions(&host).iter().all(|c| c != "stop"), "live own session is reused, not stopped");
 }
 
 #[test]
-fn refusal_when_the_port_belongs_to_another_jvm() {
+fn foreign_agent_on_default_port_is_skipped_and_never_stopped() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains("getRuntimeMXBean") {
-            Some(json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "ognl", "value": "@String[99999@host]" }, { "statusCode": 0, "type": "status" }
-            ]}}).to_string())
-        } else {
-            None
+    attach_succeeds(&host);
+    // 模拟 8563 上已有一个其它会话（未知令牌）的内置 Agent：用本窗口新令牌访问一律 401，
+    // 用无效令牌探测 version 返回 401 + agent 标记（与真实 Agent 行为一致）。
+    host.on_fetch(|req| {
+        if req.url == "http://127.0.0.1:8563/api" {
+            let bearer = bearer_of(req).unwrap_or("");
+            if bearer == "foreign-session-token" {
+                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 99999 })).to_string()));
+            }
+            return Ok(unauthorized_response());
         }
+        if req.url == "http://127.0.0.1:8564/api" {
+            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+            if payload["action"] == "version" {
+                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 14294 })).to_string()));
+            }
+            return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
+        }
+        Err(Error::Failed(format!("unexpected url {}", req.url)))
     });
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294"}));
-    assert_eq!(reply["ok"], false);
-    let msg = reply["message"].as_str().unwrap();
-    assert!(msg.contains("99999") && msg.contains("14294"), "{msg}");
-    assert!(host.process_runs().iter().all(|r| r.program != "java"), "no attach when the port is someone else's");
-    assert!(api_commands(&host).iter().all(|c| c != "stop"), "never stop another JVM's Arthas");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["bound"]["httpPort"], 8564, "occupied 8563 is skipped to 8564");
+    // 从不会向 8563 发送 stop，也不会用错误令牌调用 8563 的业务接口。
+    let to_8563: Vec<_> = host.requests().into_iter().filter(|r| r.url.contains(":8563")).collect();
+    assert!(to_8563.iter().all(|r| {
+        let body = String::from_utf8_lossy(r.body.as_deref().unwrap_or_default());
+        !body.contains("\"stop\"")
+    }), "never send stop to a foreign agent");
 }
 
-
-/// 绑定阶段的 Jackson 探测成功的 mock 网络，
-/// 用于验证 OGNL 调用走 JSON 序列化版本。
-fn json_network(
-    host: &MockHost,
-    on_command: impl Fn(&str) -> Option<String> + 'static,
-) {
-    network(host, move |command| {
-        if command.contains(r#"forName("com.fasterxml.jackson.databind.ObjectMapper", true, instances[0].getClassLoader()).getName()"#) {
-            return Some(arthas_ok("@String[com.fasterxml.jackson.databind.ObjectMapper]"));
+/// 绑定阶段 Jackson 探测成功的 mock 网络。
+fn json_network(host: &MockHost, on_action: impl Fn(&Value) -> Option<Value> + 'static) {
+    network(host, move |payload| {
+        if payload["action"] == "jacksonReady" {
+            return Some(agent_ok(json!({ "ready": true })));
         }
-        on_command(command)
+        on_action(payload)
     });
 }
 
 #[test]
 fn object_results_are_serialized_to_json_and_pretty_printed() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    json_network(&host, |command| {
-        if command.contains("writeValueAsString(#r)") && command.contains("find(") {
-            Some(arthas_ok(r#"@String[{"id":"7","total":12,"items":["a","b"]}]"#))
+    attach_succeeds(&host);
+    json_network(&host, |payload| {
+        if payload["action"] == "invoke" && payload["method"] == "find" {
+            Some(agent_ok(json!({ "value": "{\"id\":\"7\",\"total\":12,\"items\":[\"a\",\"b\"]}" })))
         } else {
             None
         }
@@ -1058,12 +931,8 @@ fn object_results_are_serialized_to_json_and_pretty_printed() {
     let mut plugin = DbinDebugTools::default();
     send(&mut plugin, &host, json!({"type": "targets"}));
 
-    // 预览仍然显示普通、可读的命令。
     let preview = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"id\":\"7\"}"}));
-    assert_eq!(
-        preview["command"],
-        r#"vmtool --action getInstances --className com.demo.svc.OrderService --limit 1 --express 'instances[0].find("7")'"#
-    );
+    assert_eq!(preview["command"], r#"com.demo.svc.OrderService.find("7")"#);
 
     let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "params": "{\"id\":\"7\"}"}));
     assert_eq!(result["ok"], true, "{result}");
@@ -1071,23 +940,22 @@ fn object_results_are_serialized_to_json_and_pretty_printed() {
     let display = result["display"].as_str().unwrap();
     assert!(display.contains("\n  \"id\": \"7\""), "pretty JSON: {display}");
     assert!(display.contains("\n  \"items\": ["), "pretty JSON: {display}");
-    assert_eq!(result["command"], preview["command"], "result shows the logical command, not the wrapper");
+    assert_eq!(result["command"], preview["command"]);
 
-    let commands = api_commands(&host);
-    let executed = commands.iter().find(|c| c.contains("find(")).expect("invoke command");
-    assert!(executed.contains("writeValueAsString(#r)"), "{executed}");
-    assert!(executed.contains("registerModules"), "{executed}");
+    let invokes: Vec<Value> = api_requests(&host).into_iter().filter(|v| v["action"] == "invoke").collect();
+    assert_eq!(invokes.len(), 1);
+    assert_eq!(invokes[0]["useJackson"], true, "agent told Jackson is available: {invokes:?}");
 }
 
 #[test]
 fn string_results_stay_plain_or_get_pretty_printed_when_they_are_json() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    json_network(&host, |command| {
-        if command.contains(r#"instances[0].raw()"#) {
-            Some(arthas_ok("@String[plain text]"))
-        } else if command.contains(r#"instances[0].jsonText()"#) {
-            Some(arthas_ok(r#"@String[{"a":1,"b":[2,3]}]"#))
+    attach_succeeds(&host);
+    json_network(&host, |payload| {
+        if payload["action"] == "invoke" && payload["method"] == "raw" {
+            Some(agent_ok(json!({ "value": "plain text" })))
+        } else if payload["action"] == "invoke" && payload["method"] == "jsonText" {
+            Some(agent_ok(json!({ "value": "{\"a\":1,\"b\":[2,3]}" })))
         } else {
             None
         }
@@ -1111,10 +979,10 @@ fn string_results_stay_plain_or_get_pretty_printed_when_they_are_json() {
 #[test]
 fn preview_uses_the_runtime_detected_application_port() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    network(&host, |command| {
-        if command.contains(r#"getProperty("local.server.port")"#) {
-            Some(arthas_ok("@String[19090]"))
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "springProperty" && payload["key"] == "local.server.port" {
+            Some(agent_ok(json!({ "value": "19090" })))
         } else {
             None
         }
@@ -1129,11 +997,9 @@ fn preview_uses_the_runtime_detected_application_port() {
     assert_eq!(preview["url"], "http://127.0.0.1:19090/user/1/roles/2");
     assert_eq!(preview["port"], 19090);
 
-    // 消息中显式指定的端口（用户输入）仍然优先。
     let preview = send(&mut plugin, &host, json!({"type": "preview", "method": 0, "params": "{\"userId\":1,\"roleId\":2}", "port": 9999}));
     assert_eq!(preview["url"], "http://127.0.0.1:9999/user/1/roles/2");
 
-    // appPort 设置非零时优先于运行期探测。
     host.set_setting("appPort", "18090");
     let catalog = send(&mut plugin, &host, json!({"type": "refresh"}));
     assert_eq!(catalog["settings"]["appPort"], 18090);
@@ -1142,19 +1008,18 @@ fn preview_uses_the_runtime_detected_application_port() {
 #[test]
 fn runtime_port_detection_is_retried_on_refresh_after_the_app_starts() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = started.clone();
-    network(&host, move |command| {
-        if command.contains(r#"getProperty("local.server.port")"#) && flag.load(std::sync::atomic::Ordering::SeqCst) {
-            Some(arthas_ok("@String[19091]"))
+    network(&host, move |payload| {
+        if payload["action"] == "springProperty" && payload["key"] == "local.server.port" && flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(agent_ok(json!({ "value": "19091" })))
         } else {
             None
         }
     });
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    // 绑定成功时 Web 服务器尚未启动：回退到工程配置。
     assert_eq!(reply["settings"]["appPort"], 8080);
     started.store(true, std::sync::atomic::Ordering::SeqCst);
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
@@ -1176,17 +1041,13 @@ fn http_timeout_hints_at_debug_breakpoints_and_the_timeout_setting() {
 }
 
 #[test]
-fn arthas_timeouts_use_the_setting_and_suggest_resuming_debug_breakpoints() {
+fn jvm_timeouts_use_the_setting_and_suggest_resuming_debug_breakpoints() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
+    attach_succeeds(&host);
     host.set_setting("invokeTimeoutSec", "60");
-    network(&host, |command| {
-        if command.contains("greet(") {
-            Some(json!({
-                "state": "INTERRUPTED",
-                "message": "The job is exceeded time limit, force interrupt",
-                "body": { "jobStatus": "RUNNING", "timeExpired": true }
-            }).to_string())
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            Some(json!({ "state": "FAILED", "message": "调用等待超时（超过 58 秒）", "code": "timeout" }))
         } else {
             None
         }
@@ -1201,15 +1062,16 @@ fn arthas_timeouts_use_the_setting_and_suggest_resuming_debug_breakpoints() {
     let err = result["error"].as_str().unwrap();
     assert!(err.contains("调试断点") && err.contains("60 秒"), "{err}");
 
-    // 请求携带了 execTimeout，因此 Arthas 自身等待约 58.5 秒，而不是默认的 30 秒。
-    let body = host
+    // 请求携带了给 Agent 的 timeoutMs（58.5 秒，给客户端留 1.5 秒余量），且 HTTP 客户端超时为 60 秒。
+    let req = host
         .requests()
         .into_iter()
-        .filter_map(|r| String::from_utf8(r.body?).ok())
-        .find(|b| b.contains("greet("))
+        .filter(|r| r.url.ends_with("/api") && String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("\"invoke\""))
+        .next()
         .expect("invoke request");
-    let sent: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(sent["execTimeout"], 58_500);
+    assert_eq!(req.timeout_ms, Some(60_000));
+    let sent: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["timeoutMs"], 58_500);
 }
 
 const USER_JAVA: &str = r#"package com.dbin.demoboot3.demos.web;
@@ -1257,9 +1119,8 @@ fn pojo_parameters_are_prefilled_from_the_project_class() {
     let m = &catalog["methods"][0];
     assert_eq!(m["label"], "GET /save_user");
     assert_eq!(m["template"], "{\n  \"name\": \"\",\n  \"age\": 0\n}");
-    assert_eq!(m["ognlTemplate"], "{\n  \"u\": {\n    \"name\": \"\",\n    \"age\": 0\n  }\n}");
+    assert_eq!(m["jvmTemplate"], "{\n  \"u\": {\n    \"name\": \"\",\n    \"age\": 0\n  }\n}");
 
-    // 使用预填模板的 HTTP 调用可以正常工作。
     let preview = send(
         &mut plugin,
         &host,
@@ -1275,62 +1136,64 @@ fn pojo_parameters_are_prefilled_from_the_project_class() {
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["body"], r#""user will save: name=, age=0""#);
 
-    // Arthas 直接调用把 POJO JSON 转成针对工程类的 Jackson readValue 调用
-// （package 从 User.java 读取）。
+    // 进程内直调把原始 POJO JSON 作为结构化参数传给 Agent。
     let preview = send(
         &mut plugin,
         &host,
-        json!({"type": "preview", "method": m["id"], "tab": "arthas", "params": m["ognlTemplate"]}),
+        json!({"type": "preview", "method": m["id"], "tab": "jvm", "params": m["jvmTemplate"]}),
     );
     assert_eq!(preview["ok"], true, "{preview}");
-    let expr = preview["expression"].as_str().unwrap();
-    assert!(expr.starts_with("instances[0].saveUser((#poL = instances[0].getClass().getClassLoader()"), "{expr}");
-    assert!(expr.contains(r#"@java.lang.Class@forName("com.fasterxml.jackson.databind.ObjectMapper", true, #poL)"#), "{expr}");
-    assert!(expr.contains(r#"@java.lang.Class@forName("com.dbin.demoboot3.demos.web.User", true, #poL)"#), "{expr}");
-    assert!(expr.contains(r#"readValue("{\"name\":\"\",\"age\":0}""#), "{expr}");
-    assert_eq!(preview["command"].as_str().unwrap().matches('\'').count(), 2, "{preview}");
+    assert_eq!(preview["mode"], "jvm");
+    assert_eq!(
+        preview["command"],
+        r#"com.dbin.demoboot3.demos.web.UserController.saveUser({"name":"","age":0})"#
+    );
+    assert_eq!(preview["consumed"][0]["place"], "arg");
 }
 
 #[test]
 fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     let host = host_with_jps(JPS);
-    let running = Arc::new(AtomicBool::new(true));
-    let owner: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let run = running.clone();
-    host.on_process("java", move |_, _| {
-        run.store(true, Ordering::SeqCst);
-        Ok(ProcessOutput {
-            status: Some(0),
-            stdout: "[INFO] Attach process 14294 success.\n".into(),
-            stderr: String::new(),
-        })
+    let running = Rc::new(RefCell::new(true));
+    // port -> 当前认可的 token
+    let tokens: Rc<RefCell<std::collections::HashMap<u16, String>>> = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let t_for_java = tokens.clone();
+    let r_for_java = running.clone();
+    host.on_process("java", move |args, stdin| {
+        r_for_java.replace(true);
+        if let Some(t) = stdin {
+            let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(8563);
+            t_for_java.borrow_mut().insert(port, t.to_owned());
+        }
+        Ok(ProcessOutput { status: Some(0), stdout: "dbin-agent attached\n".into(), stderr: String::new() })
     });
-    let run = running.clone();
-    let own = owner.clone();
+    let t_for_fetch = tokens.clone();
+    let r_for_fetch = running.clone();
     host.on_fetch(move |req| {
-        if req.url == "http://127.0.0.1:8563/api" {
-            let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).to_string();
-            let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            let command = payload["command"].as_str().unwrap_or("").to_owned();
-            if command == "stop" {
-                run.store(false, Ordering::SeqCst);
-                return Ok(json_response(200, &arthas_ok("@String[stopped]")));
-            }
-            if !run.load(Ordering::SeqCst) {
+        if req.url.starts_with("http://127.0.0.1:856") && req.url.ends_with("/api") {
+            let port: u16 = req.url.trim_start_matches("http://127.0.0.1:").trim_end_matches("/api").parse().unwrap_or(8563);
+            let bearer = bearer_of(req).unwrap_or("");
+            let expected = t_for_fetch.borrow().get(&port).cloned();
+            if expected.is_none() || !*r_for_fetch.borrow() {
                 return Err(Error::Failed("connection refused".into()));
             }
-            if command.contains("getRuntimeMXBean") {
-                let current = own.lock().unwrap().clone();
-                if let Some(name) = current {
-                    return Ok(json_response(200, &arthas_ok(&format!("@String[{name}]"))));
-                }
+            if expected.as_deref() != Some(bearer) {
+                return Ok(unauthorized_response());
             }
-            return Ok(json_response(200, &json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                { "type": "version", "version": "4.3.6" }, { "statusCode": 0, "type": "status" }
-            ]}}).to_string()));
+            let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+            let action = payload["action"].as_str().unwrap_or("");
+            if action == "stop" {
+                r_for_fetch.replace(false);
+                t_for_fetch.borrow_mut().remove(&port);
+                return Ok(json_response(200, &agent_ok(json!({})).to_string()));
+            }
+            if action == "version" {
+                return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": 14294, "runtimeName": "14294@host" })).to_string()));
+            }
+            return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
         }
         Err(Error::Failed(format!("unexpected url {}", req.url)))
     });
@@ -1339,34 +1202,37 @@ fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
-    // 绑定不得弹出 IDE 通知；由页面显示提示。
     assert!(host.notifications().is_empty(), "no popup after binding");
+    let token1 = ATTACH_STDINS.with(|v| v.borrow().last().cloned()).unwrap_or_default();
+    let token1 = tokens.borrow().get(&8563).cloned().unwrap_or(token1);
 
     // 会话健康：检查不会做任何改动，也不会重新 attach。
-    *owner.lock().unwrap() = Some("14294@host".to_owned());
     let reply = send(&mut plugin, &host, json!({"type": "rebind"}));
     assert_eq!(reply["type"], "targets");
     assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert!(reply.get("notice").is_none(), "{reply}");
     assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
+    assert_eq!(tokens.borrow().get(&8563).cloned().as_deref(), Some(token1.as_str()));
 
-    // Arthas 会话消失（被解绑 / 在别处停止）：重新绑定。
-    running.store(false, Ordering::SeqCst);
-    *owner.lock().unwrap() = None;
+    // Agent 会话消失（被停止）：重新绑定，并签发新令牌。
+    running.replace(false);
+    tokens.borrow_mut().remove(&8563);
     let reply = send(&mut plugin, &host, json!({"type": "rebind"}));
     assert_eq!(reply["bound"]["pid"], "14294", "{reply}");
     assert_eq!(reply["notice"]["ok"], true, "{reply}");
     assert!(reply["notice"]["text"].as_str().unwrap().contains("重新绑定"), "{reply}");
     assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 2);
+    assert_ne!(tokens.borrow().get(&8563).cloned().as_deref(), Some(token1.as_str()), "new attach uses a fresh token");
     assert!(host.notifications().is_empty(), "rebinding is reported on the page, not as a popup");
 
-    // 我们的端口被其他 JVM 的 Arthas 抢占：报告冲突。
-    *owner.lock().unwrap() = Some("99999@host".to_owned());
+    // 原端口 8563 被外部另一个 Agent 会话占用（未知令牌）：
+    // recheck 发现旧会话失效后重绑，自动避让到空闲端口而不去抢占/停止外部会话。
+    running.replace(true); // 外部 Agent 仍在 8563 上运行
+    tokens.borrow_mut().insert(8563, "external-token-unknown-to-plugin".to_owned());
     let reply = send(&mut plugin, &host, json!({"type": "rebind"}));
-    assert_eq!(reply["bound"], Value::Null, "{reply}");
-    assert_eq!(reply["notice"]["ok"], false, "{reply}");
-    let text = reply["notice"]["text"].as_str().unwrap();
-    assert!(text.contains("99999") && text.contains("14294"), "{text}");
+    assert_eq!(reply["notice"]["ok"], true, "{reply}");
+    assert_eq!(reply["bound"]["httpPort"], 8564, "moved to free port 8564: {reply}");
+    assert_eq!(tokens.borrow().get(&8563).map(String::as_str), Some("external-token-unknown-to-plugin"), "foreign token never overwritten/stopped");
 }
 
 #[test]
@@ -1386,8 +1252,6 @@ fn gutter_actions_expose_a_clickable_invoke_button_on_every_method_line() {
     assert_eq!(actions[0].line, line0);
     assert_eq!(actions[0].icon.as_deref(), Some("run"));
     assert!(actions[0].tooltip.contains("调用") && actions[0].tooltip.contains("getLogin"), "{}", actions[0].tooltip);
-    // 点击行号列按钮会以精确的方法 id 运行插件自己声明的命令，
-// 与光标位置无关。
     assert_eq!(actions[0].command, "dbin-debug-tools.invoke");
     let arg = actions[0].argument.as_deref().expect("method id argument");
     host.open_editor(CONTROLLER_PATH, "java", CONTROLLER, &[(0, 0, 0, 0)]);
@@ -1396,17 +1260,13 @@ fn gutter_actions_expose_a_clickable_invoke_button_on_every_method_line() {
     let msg: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(msg["focus"], 0);
     assert_eq!(host.revealed_views(), [VIEW.to_owned()]);
-    // 面板尚未挂载时发出的方法列表会被丢弃；
-// focus 会保留到页面首次请求方法列表。
     let ready = send(&mut plugin, &host, json!({"type": "ready"}));
     assert_eq!(ready["focus"], 0, "{ready}");
-    // 第二个按钮聚焦第二个方法。
     let arg = actions[1].argument.as_deref().expect("method id argument");
     plugin.run_command("dbin-debug-tools.invoke", &host.invocation(), Some(arg)).unwrap();
     let (_, text) = host.view_messages().pop().expect("catalog");
     let msg: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(msg["focus"], 1);
-    // 失效的 id 会报错，而不是悄悄调用其他方法。
     assert!(plugin.run_command("dbin-debug-tools.invoke", &host.invocation(), Some("99")).is_err());
     let other = Document { language: "rust".to_owned(), ..doc };
     assert!(plugin.gutter_actions(&other).is_empty());
@@ -1414,25 +1274,33 @@ fn gutter_actions_expose_a_clickable_invoke_button_on_every_method_line() {
 
 #[test]
 fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    // 8563（PID 14294）和 8564（PID 20156）上各有一个 Arthas agent。
+    let tokens: Rc<RefCell<std::collections::HashMap<u16, String>>> = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let t_java = tokens.clone();
+    host.on_process("java", move |args, stdin| {
+        let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(8563);
+        t_java.borrow_mut().insert(port, stdin.unwrap_or("").to_owned());
+        Ok(ProcessOutput { status: Some(0), stdout: "ok".into(), stderr: String::new() })
+    });
+    let t_fetch = tokens.clone();
     host.on_fetch(move |req| {
-        for (port, pid) in [(8563u16, "14294"), (8564u16, "20156")] {
+        for (port, pid) in [(8563u16, 14294u64), (8564u16, 20156u64)] {
             let base = format!("http://127.0.0.1:{port}/api");
             if req.url == base {
-                let raw = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).to_string();
-                let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                let command = payload["command"].as_str().unwrap_or("").to_owned();
-                if command == "stop" {
-                    return Ok(json_response(200, &arthas_ok("@String[stopped]")));
+                let expected = t_fetch.borrow().get(&port).cloned();
+                let Some(expected) = expected else { return Err(Error::Failed("connection refused".into())) };
+                let bearer = bearer_of(req).unwrap_or("");
+                if expected != bearer {
+                    return Ok(unauthorized_response());
                 }
-                if command.contains("getRuntimeMXBean") {
-                    return Ok(json_response(200, &arthas_ok(&format!("@String[{pid}@host]"))));
+                let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+                let action = payload["action"].as_str().unwrap_or("");
+                if action == "version" {
+                    return Ok(json_response(200, &agent_ok(json!({ "agent": "dbin-agent", "pid": pid, "runtimeName": format!("{pid}@host") })).to_string()));
                 }
-                return Ok(json_response(200, &json!({ "state": "SUCCEEDED", "body": { "jobStatus": "TERMINATED", "results": [
-                    { "type": "version", "version": "4.3.6" }, { "statusCode": 0, "type": "status" }
-                ]}}).to_string()));
+                return Ok(json_response(200, &agent_ok(json!({ "value": null, "ready": false })).to_string()));
             }
         }
         Err(Error::Failed(format!("unexpected url {}", req.url)))
@@ -1440,26 +1308,21 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
 
     let mut plugin = DbinDebugTools::default();
 
-    // 窗口 A（工程 /projectA）在默认端口绑定 PID 14294。
     host.set_project_root(Some("/projectA"));
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "demoA"}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["bound"]["httpPort"], 8563);
 
-    // 窗口 B（工程 /projectB）绑定另一个 PID；由于窗口 A 的 agent 占用 8563，
-// 它会自动选用下一组空闲端口。
     host.set_project_root(Some("/projectB"));
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "20156", "app": "demoB"}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["bound"]["pid"], "20156");
     assert_eq!(reply["bound"]["httpPort"], 8564);
     let last_java = host.process_runs().into_iter().rev().find(|r| is_attach_java_run(r)).expect("attach run");
-    let args = last_java.args.join(" ");
-    assert!(args.contains("--http-port 8564"), "{args}");
-    assert!(args.contains("--telnet-port 3659"), "{args}");
+    assert_eq!(last_java.args[2], "20156");
+    assert_eq!(last_java.args[3], "8564", "port auto-incremented to 8564: {:?}", last_java.args);
 
-    // 每个窗口仍然只看到自己的绑定。
     let b = send(&mut plugin, &host, json!({"type": "refresh"}));
     assert_eq!(b["bound"]["pid"], "20156", "{b}");
     host.set_project_root(Some("/projectA"));
@@ -1467,7 +1330,7 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
     assert_eq!(a["bound"]["pid"], "14294", "{a}");
     assert_eq!(a["bound"]["httpPort"], 8563);
 
-    // 解绑窗口 B 不会影响窗口 A 的绑定。
+    // 解绑窗口 B 不影响窗口 A 的绑定。
     host.set_project_root(Some("/projectB"));
     let reply = send(&mut plugin, &host, json!({"type": "unbind"}));
     assert_eq!(reply["bound"], Value::Null);
@@ -1477,13 +1340,12 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
 }
 
 #[test]
-fn json_probe_failure_keeps_the_plain_commands() {
+fn use_jackson_false_when_jackson_is_not_available() {
     let host = host_with_jps(JPS);
-    attach_succeeds(&host, false);
-    // 默认 mock 对两次 Jackson 探测都返回 "@String[hi bob 7]" → 不具备 JSON 序列化条件。
-    network(&host, |command| {
-        if command.contains("greet(") {
-            Some(arthas_ok("@String[hi bob 7]"))
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            Some(agent_ok(json!({ "value": "hi bob 7" })))
         } else {
             None
         }
@@ -1494,18 +1356,13 @@ fn json_probe_failure_keeps_the_plain_commands() {
     let result = send(&mut plugin, &host, json!({"type": "invoke", "method": 0, "params": "{\"name\":\"bob\",\"age\":7}"}));
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["display"], "hi bob 7");
-    let executed = api_commands(&host).into_iter().find(|c| c.contains("greet(")).unwrap();
-    assert_eq!(
-        executed,
-        r#"vmtool --action getInstances --className com.demo.svc.GreetService --limit 1 --express 'instances[0].greet("bob", 7)'"#
-    );
+    let executed: Vec<Value> = api_requests(&host).into_iter().filter(|v| v["action"] == "invoke").collect();
+    assert_eq!(executed.len(), 1);
+    assert_eq!(executed[0]["useJackson"], false);
 }
 
 #[test]
 fn the_rendered_page_inlines_its_stylesheet_and_script() {
-    // webview/index.html 以相对路径引用 style.css 和 app.js
-// （Web 视图正是这样从包目录加载它们）；Views::render 返回内联后的同一页面，
-// 作为单份自包含 HTML 文档。
     let page = page();
     assert!(page.contains("<!doctype html>"), "{:.80}", page);
     assert!(!page.contains(r#"href="style.css""#), "stylesheet link not inlined");

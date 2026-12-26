@@ -1,7 +1,7 @@
 /*
   面板行为：通过 openidea 桥接（openidea.postMessage / onMessage）与插件通信，
   保存视图状态（当前 Tab、已绑定目标、各折叠面板），渲染方法列表、参数 JSON、
-  命令预览与响应，并驱动绑定 / 重新绑定 / 调用等操作。
+  调用预览与响应，并驱动绑定 / 重新绑定 / 调用等操作。
 */
 (() => {
   "use strict";
@@ -39,8 +39,8 @@
 
   const PLACE_LABEL = { path: "路径参数", query: "查询参数", body: "请求体", header: "请求头", arg: "参数" };
   const PLACE_ORDER = ["path", "query", "header", "body", "arg"];
-  const TABS = ["arthas", "http"];
-  const tabOfMode = (mode) => (mode === "http" ? "http" : "arthas");
+  const TABS = ["jvm", "http"];
+  const tabOfMode = (mode) => (mode === "http" ? "http" : "jvm");
 
   const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false });
 
@@ -51,9 +51,9 @@
     file: "",
     className: "",
     methods: [],
-    // Controller 方法默认通过 Arthas 调用；HTTP 调用需手动切换。
-    tab: "arthas",
-    tabs: { http: newTab(), arthas: newTab() },
+    // Controller 方法默认通过进程内直调；HTTP 调用需手动切换。
+    tab: "jvm",
+    tabs: { http: newTab(), jvm: newTab() },
     bound: null,
     list: [],
     targetError: "",
@@ -75,13 +75,13 @@
   let toastTimer = 0;
 
   const cur = () => state.tabs[state.tab];
-  // HTTP Tab 只列出映射端点；Arthas Tab 列出所有可调用方法，
-  // 包括 Controller 映射方法（通过 OGNL/vmtool 在进程内调用）。
+  // HTTP Tab 只列出映射端点；进程内调用 Tab 列出所有可调用方法，
+  // 包括 Controller 映射方法（通过内置 Agent 在进程内调用）。
   const methodsFor = (tab) => (tab === "http" ? state.methods.filter((m) => m.mode === "http") : state.methods);
   function optionLabel(m, tab) {
-    // 在 Arthas Tab 中，映射的 Controller 方法显示方法签名而不是 HTTP 路由，
+    // 在进程内调用 Tab 中，映射的 Controller 方法显示方法签名而不是 HTTP 路由，
     // 因为它是进程内调用。
-    if (tab === "arthas" && m.mode === "http") {
+    if (tab === "jvm" && m.mode === "http") {
       const sig = String(m.signature || "");
       const at = sig.indexOf("#");
       if (at >= 0) return sig.slice(at + 1);
@@ -92,7 +92,7 @@
     if (!m) return "{}";
     const pick = tab === "http"
       ? m.template
-      : (m.ognlTemplate !== undefined && m.ognlTemplate !== null ? m.ognlTemplate : m.template);
+      : (m.jvmTemplate !== undefined && m.jvmTemplate !== null ? m.jvmTemplate : m.template);
     return pick !== undefined && pick !== null ? String(pick) : "{}";
   }
 
@@ -116,7 +116,7 @@
       btn.setAttribute("aria-selected", active ? "true" : "false");
       $("count-" + tab).textContent = String(methodsFor(tab).length);
     }
-    $("preview-label").textContent = state.tab === "http" ? "请求预览" : "Arthas 命令预览";
+    $("preview-label").textContent = state.tab === "http" ? "请求预览" : "调用预览";
   }
 
   // ── 渲染：头部 + 目标进程 ──────────────────────────────────────────────────
@@ -126,8 +126,7 @@
       badge.textContent = "PID " + state.bound.pid + " · :" + state.bound.httpPort;
       badge.className = "hd__status is-on";
       badge.title = "已绑定 " + (state.bound.app || "")
-        + (state.bound.manual ? "（手动绑定）" : "")
-        + (state.bound.tookOver ? "（已抢占原有 Arthas 会话）" : "");
+        + (state.bound.manual ? "（手动绑定）" : "") + "（已启用令牌鉴权）";
     } else {
       badge.textContent = "未绑定";
       badge.className = "hd__status";
@@ -154,13 +153,9 @@
         tag.title = "通过 PID 手动绑定";
         row.appendChild(tag);
       }
-      if (state.bound.tookOver) {
-        const tag = el("span", "badge badge--takeover", "已抢占");
-        tag.title = "已停止原有 Arthas 会话并重新挂载；解绑时会执行 stop 释放端口";
-        row.appendChild(tag);
-      } else if (state.bound.attachedByUs) {
+      if (state.bound.attachedByUs) {
         const tag = el("span", "badge badge--bound", "已挂载");
-        tag.title = "Arthas agent 由本插件挂载；解绑时会执行 stop 释放端口";
+        tag.title = "内置 Agent 由本插件挂载；解绑时会执行 stop 释放端口";
         row.appendChild(tag);
       }
       const toggle = el("button", "link-btn", state.targetsOpen ? "收起" : "切换进程");
@@ -169,13 +164,13 @@
       toggle.addEventListener("click", () => {
         state.targetsOpen = !state.targetsOpen;
         renderTargets();
-        // 展开进程列表时也顺带检查已绑定的会话是否被解绑或被其他
-        // Arthas 客户端抢占；后端会校验并在丢失时重新绑定同一 PID。
+        // 展开进程列表时也顺带检查已绑定的会话是否被解绑或 Agent 是否已停止；
+        // 后端会校验并在丢失时重新绑定同一 PID。
         if (state.targetsOpen && state.bound) host.send({ type: "rebind" });
       });
       row.appendChild(toggle);
       const btn = el("button", "link-btn", "解绑");
-      btn.title = "解除绑定（由本插件挂载的进程会执行 stop 释放 Arthas 端口）";
+      btn.title = "解除绑定（由本插件挂载的进程会执行 stop 释放 Agent 端口）";
       btn.addEventListener("click", () => host.send({ type: "unbind" }));
       row.appendChild(btn);
     } else {
@@ -301,7 +296,7 @@
       empty.hidden = false;
       empty.textContent = state.tab === "http"
         ? "这个类里没有 HTTP 接口方法（需要 @GetMapping / @PostMapping / @PutMapping / @DeleteMapping / @PatchMapping / @RequestMapping）"
-        : "这个类里没有可通过 Arthas 调用的 public 方法";
+        : "这个类里没有可进程内调用的 public 方法";
       return;
     }
     empty.hidden = true;
@@ -344,8 +339,8 @@
       meta.appendChild(el("span", "badge", m.verb === "GET" ? "HTTP GET · 路径参数自动识别" : "HTTP 接口"));
       $("port-row").hidden = false;
     } else {
-      meta.appendChild(el("span", "badge badge--ognl", m.static ? "OGNL · static" : "OGNL · 实例方法"));
-      meta.appendChild(el("span", "hint", m.static ? "直接调用类上的静态方法" : "通过 vmtool 取首个实例（Spring Bean）后调用"));
+      meta.appendChild(el("span", "badge badge--jvm", m.static ? "JVM · static" : "JVM · 实例方法"));
+      meta.appendChild(el("span", "hint", m.static ? "直接调用类上的静态方法" : "优先取存活实例（或 Spring Bean）后调用，找不到时由容器新建实例"));
       $("port-row").hidden = true;
     }
     sig.textContent = m.signature;
@@ -366,7 +361,7 @@
       hint.textContent = "路径模板里的 {name} 会从 JSON 自动取出作为路径参数"
         + (m.verb === "GET" ? "；其余字段作为查询参数" : body ? "；其余字段作为 JSON 请求体" : "；其余字段作为查询参数");
     } else {
-      hint.textContent = "按参数声明的类型把 JSON 转成 OGNL 字面量（支持基本类型、String、List、Map、数组）；对象字段需用 HTTP 接口调用";
+      hint.textContent = "按方法声明的参数类型在目标 JVM 内转换 JSON（支持基本类型、String、List/Set/Map、数组、枚举、POJO 等）";
     }
   }
 
@@ -400,7 +395,7 @@
     const changed = t.selected !== id;
     t.selected = id;
     // 始终用当前 Tab 中选中方法的模板填充参数框
-    //（HTTP Tab 用 HTTP 模板，Arthas Tab 用按位置的 OGNL 模板）。
+    //（HTTP Tab 用 HTTP 模板，进程内调用 Tab 用按位置的参数模板）。
     if (resetTemplate || changed || t.params === null || t.params === undefined) {
       t.params = templateFor(m, tab);
     }
@@ -489,8 +484,8 @@
     } else {
       const pre = el("pre");
       pre.className = "req";
-      pre.appendChild(el("div", "req__cmd", "Arthas › " + p.command));
-      pre.appendChild(el("div", "req__head", "expression: " + p.expression));
+      pre.appendChild(el("div", "req__cmd", "JVM › " + p.command));
+      if (p.target) pre.appendChild(el("div", "req__head", p.target));
       box.appendChild(pre);
     }
     // 已消费参数标签
@@ -542,9 +537,9 @@
       reason = "正在生成调用预览…";
     } else if (!p.ok) {
       reason = p.error || "参数或请求有误，无法调用";
-      canSwitchHttp = state.tab === "arthas" && m.mode === "http";
-    } else if (p.mode === "ognl" && !state.bound) {
-      reason = "Arthas 调用需要先在上方「目标进程」绑定 JVM（可在列表中点击，或手动输入 PID）";
+      canSwitchHttp = state.tab === "jvm" && m.mode === "http";
+    } else if (p.mode === "jvm" && !state.bound) {
+      reason = "进程内调用需要先在上方「目标进程」绑定 JVM（可在列表中点击，或手动输入 PID）";
     }
     const enabled = !!(m && p && p.ok && p.methodId === t.selected) && !t.busy && !reason;
     btn.disabled = !enabled;
@@ -595,8 +590,8 @@
         line.title = raw;
         body.appendChild(line);
       }
-    } else if (r.ok && r.mode === "ognl") {
-      head.appendChild(el("span", "status status--info", "Arthas · OGNL"));
+    } else if (r.ok && r.mode === "jvm") {
+      head.appendChild(el("span", "status status--info", "进程内调用"));
       meta.textContent = (r.json ? "JSON · " : "") + (r.elapsedMs !== undefined ? r.elapsedMs + " ms" : "");
       head.appendChild(meta);
       const shown = r.display !== undefined && r.display !== "" ? r.display : (r.value || "(无返回值)");
@@ -606,16 +601,16 @@
       } else if (r.via === "springBean" || r.viaSpring) {
         body.appendChild(el("div", "note", "· 类尚未加载或没有实例，已通过 Spring ApplicationContext 获取 Bean 后调用"));
       }
-      // Arthas 原始返回值与执行的命令：默认折叠。
+      // 原始返回值与调用目标：默认折叠。
       if (r.value || r.command) {
         const more = el("details", "res-more");
-        more.appendChild(el("summary", "", "Arthas 返回详情"));
+        more.appendChild(el("summary", "", "调用详情"));
         if (r.value && (r.json || r.value !== r.display)) {
           more.appendChild(el("div", "res-more__label", "原始返回"));
           more.appendChild(el("div", "res-raw", r.value));
         }
         if (r.command) {
-          more.appendChild(el("div", "res-more__label", "执行命令"));
+          more.appendChild(el("div", "res-more__label", "调用目标"));
           more.appendChild(el("div", "res-cmd", r.command));
         }
         body.appendChild(more);
@@ -624,7 +619,7 @@
       head.appendChild(el("span", "status status--bad", "失败"));
       head.appendChild(meta);
       body.appendChild(el("div", "res-err", r.error || "调用失败"));
-      const where = r.mode === "ognl" ? r.command : (r.method && r.url ? r.method + " " + r.url : "");
+      const where = r.mode === "jvm" ? r.command : (r.method && r.url ? r.method + " " + r.url : "");
       if (where) body.appendChild(el("div", "res-cmd", where));
     }
   }
@@ -687,12 +682,12 @@
 
   // ── 接收消息 ────────────────────────────────────────────────────────────────
   function tabOfMessage(msg) {
-    if (msg.tab === "http" || msg.tab === "arthas") return msg.tab;
+    if (msg.tab === "http" || msg.tab === "jvm") return msg.tab;
     const id = msg.methodId !== undefined ? msg.methodId : msg.method;
     const m = state.methods.find((x) => x.id === id);
     if (m) return tabOfMode(m.mode);
     if (msg.mode === "http") return "http";
-    if (msg.mode === "ognl") return "arthas";
+    if (msg.mode === "jvm") return "jvm";
     return null;
   }
 
@@ -728,9 +723,9 @@
       for (const tab of TABS) state.tabs[tab] = newTab();
     }
     if (focusMethod) {
-      // Controller（或其他）方法默认在 Arthas Tab 打开：进程内调用是默认方式；
+      // Controller（或其他）方法默认在进程内调用 Tab 打开：进程内调用是默认方式；
       // HTTP 调用仍可通过切换到对应 Tab 使用。
-      const tab = "arthas";
+      const tab = "jvm";
       const t = state.tabs[tab];
       state.tab = tab;
       t.selected = focusMethod.id;
@@ -763,9 +758,9 @@
       }
     }
 
-    // 只有 Arthas 方法的文件应默认打开 Arthas Tab，反之亦然。
+    // 只有进程内方法的文件应默认打开进程内调用 Tab，反之亦然。
     if (!focusMethod && methodsFor(state.tab).length === 0) {
-      const other = state.tab === "http" ? "arthas" : "http";
+      const other = state.tab === "http" ? "jvm" : "http";
       if (methodsFor(other).length > 0) state.tab = other;
     }
 

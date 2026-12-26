@@ -1,23 +1,24 @@
 //! dbin-debug-tools for OpenIDEA 插件入口：插件声明（`Plugin`、`Views`、
 //! `LanguageFeatures`）、消息路由、调用命令与行号列按钮、面板页面拼装。
 //!
-//! 通过 `arthas-boot.jar` 绑定运行中的 JVM，并调用光标所在的方法。
+//! 通过内置自研轻量 Agent（`dbin-agent.jar` + JDK Attach）绑定运行中的 JVM，
+//! 并调用光标所在的方法（或在「HTTP 调用」Tab 发送 Spring HTTP 请求）。
 //!
 //! 页面是由 `webview/` 拼装出的单份 HTML 文档，负责表单交互；本 crate 负责
-//! 与 IDE 打交道：用 `jps -lvm` 列出 JVM、匹配当前工程并挂载、对 Java 文件
-//! 的方法分类（Spring 映射端点 / 可 OGNL 调用的方法）、根据用户输入的 JSON
-//! 构造 HTTP / OGNL 调用并执行。
+//! 与 IDE 打交道：用 `jps -lvm` 列出 JVM、匹配当前工程并挂载内置 Agent、对 Java 文件
+//! 的方法分类（Spring 映射端点 / 可进程内调用的方法）、根据用户输入的 JSON
+//! 构造 HTTP / 进程内结构化调用并执行。
 //!
 //! 功能目录：
 //! - `analysis`：Java / Spring / 工程配置解析（`java`、`spring`、`project`）
-//! - `arthas`：JVM 列表、attach、Arthas HTTP API 与运行期探测
+//! - `agent`：JVM 列表、内置 Agent 释放与挂载、回环 HTTP JSON API 与运行期探测
 //! - `binding`：扫描 JVM、attach、端口选择、重绑 / 解绑
 //! - `invoke`：面板调用处理（`handler`）以及把端点与 JSON 构造成 HTTP
-//!   （`http`）或 OGNL（`ognl`）调用
+//!   （`http`）或进程内（`jvm`）调用
 //! - `state`（根目录文件）：设置、按窗口隔离的绑定状态、端口默认值
 
+mod agent;
 mod analysis;
-mod arthas;
 mod binding;
 mod invoke;
 mod state;

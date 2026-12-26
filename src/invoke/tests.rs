@@ -1,4 +1,4 @@
-//! 调用构造测试：HTTP 请求、OGNL 字面量以及页面读取的预览 JSON。
+//! 调用构造测试：HTTP 请求、进程内结构化调用参数以及页面读取的预览 JSON。
 
 use super::*;
 use crate::analysis::java;
@@ -62,7 +62,6 @@ fn fields_with_user() -> Fields {
     fields.insert(
         "User".to_owned(),
         crate::analysis::spring::PojoInfo {
-            class: "com.demo.model.User".to_owned(),
             fields: vec![("name".to_owned(), "String".to_owned()), ("age".to_owned(), "Integer".to_owned())],
             enum_values: Vec::new(),
         },
@@ -94,15 +93,8 @@ fn call_of(built: &Built) -> &HttpCall {
     }
 }
 
-fn ognl(ep: &spring::Endpoint, params: &str) -> Built {
+fn jvm(ep: &spring::Endpoint, params: &str) -> Built {
     build(ep, &obj(params), 8080, "").expect("built")
-}
-
-fn command_of(built: &Built) -> &OgnlCall {
-    match built {
-        Built::Ognl { call, .. } => call,
-        _ => panic!("expected ognl"),
-    }
 }
 
 #[test]
@@ -212,107 +204,87 @@ fn non_object_params_are_refused() {
     }
 }
 
-#[test]
-fn static_methods_become_ognl_expressions() {
-    let built = ognl(&ep("staticCall"), r#"{"a": "it's \"fine\"\n", "b": 3}"#);
-    let call = command_of(&built);
-    assert_eq!(call.expression, r#"@com.demo.web.OrderController@staticCall("it\u0027s \"fine\"\n", 3)"#);
-    assert_eq!(call.command, format!("ognl '{}'", call.expression));
-    // 命令保持单行，唯一的单引号只用于包裹参数。
-    assert_eq!(call.command.matches('\'').count(), 2);
+fn jvm_call<'a>(built: &'a Built) -> &'a JvmCall {
+    match built {
+        Built::Jvm { call, .. } => call,
+        _ => panic!("expected jvm"),
+    }
 }
 
 #[test]
-fn instance_methods_go_through_vmtool_instances() {
-    let built = ognl(&ep("instanceCall"), r#"{"a": "x", "b": 1}"#);
-    let call = command_of(&built);
-    assert_eq!(call.expression, r#"instances[0].instanceCall("x", 1)"#);
-    assert_eq!(
-        call.command,
-        r#"vmtool --action getInstances --className com.demo.web.OrderController --limit 1 --express 'instances[0].instanceCall("x", 1)'"#
-    );
+fn static_methods_pass_raw_json_args_and_a_readable_preview() {
+    let built = jvm(&ep("staticCall"), r#"{"a": "it's \"fine\"\n", "b": 3}"#);
+    let call = jvm_call(&built);
+    assert!(call.is_static);
+    assert_eq!(call.class_name, "com.demo.web.OrderController");
+    assert_eq!(call.method, "staticCall");
+    assert_eq!(call.args, vec![Value::String("it's \"fine\"\n".to_owned()), json!(3)]);
+    assert_eq!(call.command, r#"com.demo.web.OrderController.staticCall("it's \"fine\"\n", 3)"#);
+    // 人类可读预览不拼接任何脚本语法。
+    assert!(!call.command.contains("ognl") && !call.command.contains("@"));
 }
 
 #[test]
-fn collections_and_arrays_become_ognl_literals() {
-    let built = ognl(&ep("listCall"), r#"{"tags": ["a", "b"], "counts": {"x": 1, "y": 2}}"#);
-    assert_eq!(command_of(&built).expression, r#"instances[0].listCall({"a", "b"}, #{"x": 1, "y": 2})"#);
-    let built = ognl(&ep("arrayCall"), r#"{"names": ["a", "b"], "nums": [1, 2]}"#);
-    assert_eq!(
-        command_of(&built).expression,
-        r#"instances[0].arrayCall(new java.lang.String[]{"a", "b"}, new int[]{1, 2})"#
-    );
-    let built = ognl(&ep("listCall"), r#"{"tags": [], "counts": {}}"#);
-    assert_eq!(command_of(&built).expression, "instances[0].listCall({}, #{})");
+fn instance_methods_carry_class_bean_and_ordered_json_args() {
+    let built = jvm(&ep("instanceCall"), r#"{"a": "x", "b": 1}"#);
+    let call = jvm_call(&built);
+    assert!(!call.is_static);
+    assert_eq!(call.bean_name, "orderController");
+    assert_eq!(call.args, vec![json!("x"), json!(1)]);
+    assert!(call.target.contains("存活实例") && call.target.contains("orderController"));
 }
 
 #[test]
-fn numbers_booleans_and_object_values_are_typed() {
-    let built = ognl(&ep("longCall"), r#"{"n": 42, "d": 1, "flag": true}"#);
-    assert_eq!(command_of(&built).expression, "instances[0].longCall(42L, 1.0, true)");
-    let built = ognl(&ep("objectCall"), r#"{"o": {"k": [1, null, "v"]}}"#);
-    assert_eq!(command_of(&built).expression, r#"instances[0].objectCall(#{"k": {1L, null, "v"}})"#);
-    let built = ognl(&ep("objectCall"), r#"{"o": null}"#);
-    assert_eq!(command_of(&built).expression, "instances[0].objectCall(null)");
+fn collections_arrays_numbers_booleans_and_objects_stay_structured_json() {
+    let built = jvm(&ep("listCall"), r#"{"tags": ["a", "b"], "counts": {"x": 1, "y": 2}}"#);
+    assert_eq!(jvm_call(&built).args, vec![json!(["a", "b"]), json!({"x": 1, "y": 2})]);
+
+    let built = jvm(&ep("arrayCall"), r#"{"names": ["a", "b"], "nums": [1, 2]}"#);
+    assert_eq!(jvm_call(&built).args, vec![json!(["a", "b"]), json!([1, 2])]);
+
+    let built = jvm(&ep("longCall"), r#"{"n": 42, "d": 1, "flag": true}"#);
+    assert_eq!(jvm_call(&built).args, vec![json!(42), json!(1), json!(true)]);
+
+    let built = jvm(&ep("objectCall"), r#"{"o": {"k": [1, null, "v"]}}"#);
+    assert_eq!(jvm_call(&built).args, vec![json!({"k": [1, null, "v"]})]);
+
+    // 依赖 jar 里工程没有源码的复杂类型也允许透传给 Agent，由 Agent 在 JVM 内尝试转换。
+    let built = jvm(&ep("pojoCall"), r#"{"user": {"name": "a"}}"#);
+    assert_eq!(jvm_call(&built).args, vec![json!({"name": "a"})]);
 }
 
 #[test]
-fn unsupported_or_missing_ognl_parameters_are_refused() {
-    let err = build(&ep("pojoCall"), &obj(r#"{"user": {"name": "a"}}"#), 8080, "").unwrap_err();
-    assert!(err.contains("User"), "{err}");
-    assert!(err.contains("OGNL"), "{err}");
+fn missing_or_non_object_or_framework_params_are_refused() {
     let err = build(&ep("staticCall"), &obj(r#"{"a": "x"}"#), 8080, "").unwrap_err();
     assert!(err.contains("b"), "{err}");
-    let err = build(&ep("longCall"), &obj(r#"{"n": "not-a-number", "d": 1, "flag": true}"#), 8080, "").unwrap_err();
-    assert!(err.contains("n"), "{err}");
-    let err = build(&ep("listCall"), &obj(r#"{"tags": "oops", "counts": {}}"#), 8080, "").unwrap_err();
-    assert!(err.contains("tags"), "{err}");
+    let err = build(&ep("staticCall"), &obj(r#"[1, 2]"#), 8080, "").unwrap_err();
+    assert!(err.contains("JSON 对象"), "{err}");
+
+    // 框架注入参数：非 null 给出明确指引，null 允许传递。
+    let mut e = ep("instanceCall");
+    e.params[0].ty = "HttpServletRequest".to_owned();
+    let err = build(&e, &obj(r#"{"a": "not-null", "b": 1}"#), 8080, "").unwrap_err();
+    assert!(err.contains("框架注入") && err.contains("null"), "{err}");
+    let ok = build(&e, &obj(r#"{"a": null, "b": 1}"#), 8080, "").unwrap();
+    assert_eq!(jvm_call(&ok).args[0], Value::Null);
+
+    // 非法类名/方法名被拒绝。
+    let mut e = ep("staticCall");
+    e.class = "com.demo.Foo;evil".to_owned();
+    assert!(build(&e, &obj(r#"{"a":"x","b":1}"#), 8080, "").is_err());
 }
 
 #[test]
-fn pojo_parameters_are_deserialized_by_jackson_inside_the_jvm() {
+fn pojo_parameters_are_passed_for_jackson_in_jvm() {
     let file = java::parse(SRC).unwrap();
     let eps = spring::endpoints_with(&file, &fields_with_user());
     let save = eps.iter().find(|e| e.method == "saveUser").expect("saveUser");
     let params = obj(r#"{"u": {"name": "alice", "age": 7}}"#);
-    let built = build_for(save, &params, 8080, "", Some("arthas")).expect("built");
-    let call = command_of(&built);
-    let arg = r#"(#poL = instances[0].getClass().getClassLoader(), #poM = @java.lang.Class@forName("com.fasterxml.jackson.databind.ObjectMapper", true, #poL).newInstance(), #poM.registerModules(#poM.findModules(#poL)), #poM.readValue("{\"name\":\"alice\",\"age\":7}", @java.lang.Class@forName("com.demo.model.User", true, #poL)))"#;
-    assert_eq!(call.expression, format!("instances[0].saveUser({arg})"));
-    assert!(call.command.starts_with("vmtool --action getInstances --className com.demo.web.OrderController --limit 1"));
-    // 只有 `--express` 参数用单引号包裹。
-    assert_eq!(call.command.matches('\'').count(), 2);
-    let json = call.json_command.as_deref().expect("json variant");
-    assert!(json.contains("readValue"));
-    assert!(json.contains("writeValueAsString(#r)"));
-    assert_eq!(json.matches('\'').count(), 2);
-    // 回退在 ApplicationContext 实例上求值。
-    assert_eq!(call.fallbacks.len(), 4);
-    let fallback_arg_ctx = arg.replace("instances[0].getClass().getClassLoader()", "#c.getClassLoader()");
-    for fb in &call.fallbacks[..3] {
-        assert!(fb.command.contains(&fallback_arg_ctx), "{}", fb.command);
-        let fjson = fb.json_command.as_deref().expect("fallback json");
-        assert!(fjson.contains(&fallback_arg_ctx), "{}", fjson);
-        assert_eq!(fjson.matches('\'').count(), 2);
-    }
-    let plain = call.fallbacks.last().unwrap();
-    assert!(plain.command.starts_with("ognl '"));
-    let plain_arg = arg.replace("instances[0].getClass().getClassLoader()", "@java.lang.Thread@currentThread().getContextClassLoader()");
-    assert!(plain.command.contains(&plain_arg), "{}", plain.command);
-    assert_eq!(plain.command.matches('\'').count(), 2);
-    // 普通的（非映射）实例方法也使用同样的字面量。
-    let pojo_call = eps.iter().find(|e| e.method == "pojoCall").expect("pojoCall");
-    let built = build(pojo_call, &obj(r#"{"user": {"name": "bob"}}"#), 8080, "").expect("built");
-    assert!(command_of(&built).expression.starts_with("instances[0].pojoCall((#poL = instances[0].getClass().getClassLoader()"));
-    // 静态调用通过 controller 自己的类加载器解析类。
-    let static_call = eps.iter().find(|e| e.method == "staticPojo").expect("staticPojo");
-    let built = build(static_call, &obj(r#"{"u": {"name": "x", "age": 1}}"#), 8080, "").expect("built");
-    let call = command_of(&built);
-    assert_eq!(
-        call.expression,
-        r#"@com.demo.web.OrderController@staticPojo((#poL = @com.demo.web.OrderController@class.getClassLoader(), #poM = @java.lang.Class@forName("com.fasterxml.jackson.databind.ObjectMapper", true, #poL).newInstance(), #poM.registerModules(#poM.findModules(#poL)), #poM.readValue("{\"name\":\"x\",\"age\":1}", @java.lang.Class@forName("com.demo.model.User", true, #poL))))"#
-    );
-    assert_eq!(call.command.matches('\'').count(), 2);
+    let built = build_for(save, &params, 8080, "", Some("jvm")).expect("built");
+    let call = jvm_call(&built);
+    assert_eq!(call.args, vec![json!({"name": "alice", "age": 7})]);
+    assert_eq!(call.class_name, "com.demo.web.OrderController");
+
     // HTTP Tab 仍然为映射方法构造查询风格的请求。
     let http_built = build_for(save, &obj(r#"{"name": "alice", "age": 7}"#), 8080, "", Some("http")).expect("http");
     assert_eq!(call_of(&http_built).url, "http://127.0.0.1:8080/api/save_user?name=alice&age=7");
@@ -328,96 +300,27 @@ fn preview_json_has_the_shape_the_page_reads() {
     assert_eq!(preview["url"], "http://127.0.0.1:8080/api/users/1/roles/2");
     assert_eq!(preview["consumed"][0]["name"], "userId");
     assert_eq!(preview["consumed"][0]["place"], "path");
-    let built = ognl(&ep("staticCall"), r#"{"a": "x", "b": 1}"#);
+
+    let built = jvm(&ep("staticCall"), r#"{"a": "x", "b": 1}"#);
     let preview = built.to_json();
     assert_eq!(preview["ok"], true);
-    assert_eq!(preview["mode"], "ognl");
-    assert_eq!(preview["expression"], r#"@com.demo.web.OrderController@staticCall("x", 1)"#);
+    assert_eq!(preview["mode"], "jvm");
+    assert!(preview["command"].as_str().unwrap().contains("staticCall"));
+    assert!(preview["target"].as_str().unwrap().contains("静态"));
     assert_eq!(preview["consumed"][0]["place"], "arg");
 }
 
 #[test]
-fn mapped_methods_also_build_an_arthas_call_when_the_tab_asks_for_it() {
+fn mapped_methods_also_build_a_jvm_call_when_the_tab_asks_for_it() {
     let e = ep("getLogin");
     let params = obj(r#"{"userId": "123", "roleId": "abc"}"#);
-    // 默认 / HTTP Tab：真实 HTTP 请求。
     let built = build_for(&e, &params, 8080, "", Some("http")).expect("http");
     assert_eq!(call_of(&built).url, "http://127.0.0.1:8080/api/users/123/roles/abc");
-    // Arthas Tab：在进程内调用 controller 方法。
-    let built = build_for(&e, &params, 8080, "", Some("arthas")).expect("arthas");
-    let call = command_of(&built);
-    assert_eq!(
-        call.command,
-        r#"vmtool --action getInstances --className com.demo.web.OrderController --limit 1 --express 'instances[0].getLogin("123", "abc")'"#
-    );
+
+    let built = build_for(&e, &params, 8080, "", Some("jvm")).expect("jvm");
+    assert_eq!(jvm_call(&built).args, vec![json!("123"), json!("abc")]);
+
     // 未映射的方法不能通过 HTTP 发送。
     let err = build_for(&ep("instanceCall"), &obj(r#"{"a": "x", "b": 1}"#), 8080, "", Some("http")).unwrap_err();
-    assert!(err.contains("Arthas"), "{err}");
-}
-
-#[test]
-fn instance_calls_carry_spring_context_fallbacks() {
-    let built = ognl(&ep("instanceCall"), r#"{"a": "x' \" y", "b": 1}"#);
-    let call = command_of(&built);
-    assert_eq!(call.fallbacks.len(), 4);
-    assert_eq!(
-        call.fallbacks[0].command,
-        r#"vmtool --action getInstances --className org.springframework.context.ApplicationContext --limit 5 --express '(#cs = instances.{? #this.containsBean("orderController")}, #c = #cs[0], #c.getBean("orderController").instanceCall("x\u0027 \" y", 1))'"#
-    );
-    assert_eq!(call.fallbacks[0].via, "springBean");
-    assert!(call.fallbacks[1].command.contains(r#"@java.lang.Class@forName("com.demo.web.OrderController", true, #this.getClassLoader())"#));
-    assert!(call.fallbacks[1].command.contains(r#"#c.getBean(@java.lang.Class@forName("com.demo.web.OrderController", true, #c.getClassLoader()))"#));
-    assert_eq!(call.fallbacks[1].via, "springBean");
-    // 不是 Spring bean：新建实例并在其上调用方法。
-    assert!(call.fallbacks[2].command.contains(r#"#c.getAutowireCapableBeanFactory().createBean(@java.lang.Class@forName("com.demo.web.OrderController", true, #c.getClassLoader())).instanceCall("x\u0027 \" y", 1)"#));
-    assert_eq!(call.fallbacks[2].via, "newInstance");
-    // 纯 JVM（完全没有 Spring）：通过应用类加载器 Class.forName。
-    assert!(call.fallbacks[3].command.starts_with("ognl '"));
-    assert!(call.fallbacks[3].command.contains(r#"@java.lang.Class@forName("com.demo.web.OrderController", true, @java.lang.Thread@currentThread().getContextClassLoader()).newInstance().instanceCall("x\u0027 \" y", 1)"#));
-    assert_eq!(call.fallbacks[3].via, "newInstance");
-    // 静态调用只在 OGNL 无法加载类（boot jar）时回退：
-// 先在已有实例上，再在容器创建的实例上。
-    let built = ognl(&ep("staticCall"), r#"{"a": "x", "b": 1}"#);
-    let sb = command_of(&built);
-    assert_eq!(sb.fallbacks.len(), 2);
-    assert!(sb.fallbacks[0].command.starts_with("vmtool --action getInstances --className com.demo.web.OrderController --limit 1 --express 'instances[0].staticCall("));
-    assert!(sb.fallbacks[1].command.contains("getAutowireCapableBeanFactory().createBean("));
-    assert_eq!(sb.fallbacks[0].via, "springBean");
-    assert_eq!(sb.fallbacks[1].via, "newInstance");
-}
-
-#[test]
-fn instance_calls_carry_a_json_serializing_variant() {
-    let built = ognl(&ep("instanceCall"), r#"{"a": "x", "b": 1}"#);
-    let call = command_of(&built);
-    // 普通命令保持为预览显示的内容。
-    assert_eq!(
-        call.command,
-        r#"vmtool --action getInstances --className com.demo.web.OrderController --limit 1 --express 'instances[0].instanceCall("x", 1)'"#
-    );
-    let json = call.json_command.as_deref().expect("json variant");
-    assert!(json.starts_with("vmtool --action getInstances --className com.demo.web.OrderController --limit 1 --express '("));
-    assert!(json.contains(r#"#r = instances[0].instanceCall("x", 1)"#), "{json}");
-    assert!(json.contains(r#"@java.lang.Class@forName("com.fasterxml.jackson.databind.ObjectMapper", true, #l).newInstance()"#), "{json}");
-    assert!(json.contains(r#"#r instanceof java.lang.String"#), "{json}");
-    assert!(json.contains(r#"#m.registerModules(#m.findModules(#l))"#), "{json}");
-    assert!(json.contains(r#"#m.writeValueAsString(#r)"#), "{json}");
-    assert_eq!(call.exec_command(false), call.command);
-    assert_eq!(call.exec_command(true), json);
-    // 只有包裹 `--express` 参数的两个引号可以是单引号。
-    assert_eq!(json.matches('\'').count(), 2, "{json}");
-
-    // 每个回退也都有 JSON 版本，使用上下文的类加载器。
-    for fallback in &call.fallbacks {
-        let fjson = fallback.json_command.as_deref().expect("fallback json");
-        assert!(fjson.contains("ClassLoader()"), "{fjson}");
-        assert!(fjson.contains("writeValueAsString(#r)"), "{fjson}");
-        assert_eq!(fjson.matches('\'').count(), 2, "{fjson}");
-    }
-    // 静态调用也有 JSON 版本，使用类字面量的类加载器。
-    let built = ognl(&ep("staticCall"), r#"{"a": "x", "b": 1}"#);
-    let static_json = command_of(&built).json_command.clone().expect("static json");
-    assert!(static_json.starts_with("ognl '("), "{static_json}");
-    assert!(static_json.contains(r#"@com.demo.web.OrderController@class.getClassLoader()"#), "{static_json}");
-    assert!(static_json.contains(r#"#r = @com.demo.web.OrderController@staticCall("x", 1)"#), "{static_json}");
+    assert!(err.contains("进程内调用"), "{err}");
 }

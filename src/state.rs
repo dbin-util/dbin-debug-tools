@@ -6,17 +6,15 @@ use std::collections::HashMap;
 use openidea_plugin::{Invocation, host};
 use serde_json::{Value, json};
 
-use crate::arthas;
 use crate::analysis::project::{self, ProjectInfo};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
     pub(crate) auto_bind: bool,
     pub(crate) http_port: u16,
-    pub(crate) telnet_port: u16,
     pub(crate) app_port: u16,
-    /// 一次调用（Arthas 或 HTTP）最多等待结果的时间（毫秒）。
-/// JVM 停在调试断点时只有 Resume 后才会响应，所以默认值较宽裕，并可在设置中调整。
+    /// 一次调用（进程内或 HTTP）最多等待结果的时间（毫秒）。
+    /// JVM 停在调试断点时只有 Resume 后才会响应，所以默认值较宽裕，并可在设置中调整。
     pub(crate) invoke_timeout_ms: u32,
 }
 
@@ -28,13 +26,11 @@ fn port_setting(key: &str, fallback: u16) -> u16 {
 }
 
 pub(crate) fn settings() -> Settings {
-    // 启动器固定使用插件内置的 arthas-boot.jar（见 `arthas::ensure_bundled_jar`）。
-    // 不读取任何“自定义 JAR 路径”设置：插件设置按当前工程解析，工程内的配置
-    // 不能决定要执行的 JAR，否则打开一个不受信任的工程就可能被替换执行任意 JAR。
+    // 内置 Agent 固定使用随插件发布的 dbin-agent.jar（见 `agent::ensure_bundled_jar`），
+    // 不读取任何“自定义 JAR 路径”设置：工程内配置不能决定要执行的代码。
     Settings {
         auto_bind: host::setting_bool("autoBind").unwrap_or(true),
         http_port: port_setting("httpPort", 8563),
-        telnet_port: port_setting("telnetPort", 3658),
         app_port: host::setting_number("appPort")
             .filter(|n| *n >= 0.0 && *n <= 65535.0)
             .map(|n| n as u16)
@@ -57,28 +53,28 @@ pub(crate) struct Bound {
     pub(crate) pid: String,
     pub(crate) app: String,
     pub(crate) http_port: u16,
-    pub(crate) telnet_port: u16,
-    /// 为 true 表示 agent 由本插件挂载，解绑时可以 `stop` 它。
+    /// 本次绑定生成的 Bearer 会话令牌，只保存在插件内存中：
+    /// 不写入工程文件、不放进进程命令行、不发送给 Webview 页面或日志。
+    pub(crate) token: String,
+    /// 为 true 表示内置 Agent 由本插件挂载，解绑时会发送 `stop` 释放它。
     pub(crate) attached_by_us: bool,
     /// 为 true 表示 PID 是用户手动输入的，而不是从扫描列表中选择的。
     pub(crate) manual: bool,
-    /// 为 true 表示该 PID 原有的 Arthas 会话已被停止，以便本插件挂载自己的 agent。
-    pub(crate) took_over: bool,
     /// 被绑定进程的 `jps -lvm` 启动参数（用于读取 `-Dserver.port=…`）。
     pub(crate) args: String,
     /// 被绑定的 Spring Boot 应用实际启动的 HTTP 端口（`local.server.port`），
-/// 在上下文就绪后通过 Arthas 探测得到。
+    /// 在上下文就绪后通过内置 Agent 探测得到。
     pub(crate) detected_port: Option<u16>,
     /// 运行期从 Spring Environment 读取的 context path（`server.servlet.context-path`
-/// / `server.context-path`），包含 Apollo/Nacos/启动参数覆盖后的值。
+    /// / `server.context-path`），包含 Apollo/Nacos/启动参数覆盖后的值。
     pub(crate) detected_context: Option<String>,
-    /// Jackson 是否可用，用于把对象返回值序列化为 JSON。
+    /// Jackson 是否可用，用于在 JVM 内序列化对象返回值与反序列化 POJO 参数。
     pub(crate) json_ready: bool,
 }
 
 /// 属于单个 IDE 窗口工程的状态：绑定到哪个 JVM、自动绑定尝试记录，以及编辑器要求聚焦的方法。
 /// 插件是一个由所有窗口共享的 WebAssembly 实例，所以绑定状态按工程根目录隔离：
-/// 两个打开不同工程的窗口各自绑定自己的 JVM（各自的 Arthas agent 也使用独立的 HTTP/telnet 端口）。
+/// 两个打开不同工程的窗口各自绑定自己的 JVM（各自的 Agent 也使用独立的 HTTP 端口）。
 #[derive(Default)]
 pub(crate) struct WindowState {
     pub(crate) bound: Option<Bound>,
@@ -108,7 +104,6 @@ pub(crate) fn bound_json(bound: &Bound) -> Value {
         "httpPort": bound.http_port,
         "attachedByUs": bound.attached_by_us,
         "manual": bound.manual,
-        "tookOver": bound.took_over,
     })
 }
 
@@ -121,7 +116,6 @@ pub(crate) fn settings_json(s: &Settings, app_port: u16, context_path: &str) -> 
         "appPort": app_port,
         "contextPath": context_path,
         "invokeTimeoutSec": s.invoke_timeout_ms / 1000,
-        "bundledArthas": format!("Arthas {}", arthas::BUNDLED_BOOT_VERSION),
     })
 }
 
@@ -165,7 +159,7 @@ impl DbinDebugTools {
     }
 
     /// 面板使用的初始端口：显式设置 → 被绑定应用实际启动的端口（从 Spring Environment 读取）
-/// → 被绑定 JVM 的 `-Dserver.port` → 工程配置 → 8080。
+    /// → 被绑定 JVM 的 `-Dserver.port` → 工程配置 → 8080。
     pub(crate) fn default_port(&self, ctx: &Invocation, info: &ProjectInfo) -> u16 {
         let s = settings();
         if s.app_port != 0 {
@@ -184,7 +178,7 @@ impl DbinDebugTools {
     }
 
     /// 面板使用的初始 context path：运行中的 JVM 报告的（Spring Environment，包含 Apollo/Nacos/`-D` 覆盖）
-/// → JVM 启动参数 → 静态工程配置。
+    /// → JVM 启动参数 → 静态工程配置。
     pub(crate) fn context_path(&self, ctx: &Invocation, info: &ProjectInfo) -> String {
         let bound = self.window(ctx).and_then(|w| w.bound.as_ref());
         if let Some(detected) = bound.and_then(|b| b.detected_context.as_ref()) {
