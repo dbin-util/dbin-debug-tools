@@ -1,0 +1,23 @@
+[package]
+name = "dbin-debug-tools"
+version = "0.3.6"
+edition = "2024"
+publish = false
+
+# 插件独立构建（目标 wasm32-wasip2），不位于任何 IDE 工作区内。
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.39" }
+# preserve_order：用户输入的 JSON 在查询串、请求体和模板中保持键顺序。
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

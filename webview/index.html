@@ -1,0 +1,143 @@
+<!--
+  工具窗口页面：只包含页面结构。样式在 style.css，行为在 app.js；
+  Web 视图从本目录加载这两个文件，src/lib.rs 中的 Views::render 会把它们
+  内联成单份自包含的 HTML 文档。
+-->
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dbin-debug-tools</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="panel">
+  <div class="hd">
+    <span class="hd__title">DBIN-DEBUG-TOOLS</span>
+    <span class="hd__status" id="hd-status" title="目标进程">未绑定</span>
+    <span class="hd__spacer"></span>
+  </div>
+
+  <div class="body">
+    <!-- 目标进程 -->
+    <section class="block">
+      <div class="sec">
+        <span>目标进程</span>
+        <span class="sec__hint" id="auto-hint"></span>
+        <button class="icon-btn icon-btn--sm" id="btn-refresh" title="刷新当前文件与进程">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v2.6h-2.6"/></svg>
+        </button>
+      </div>
+      <div class="card" id="target-card">
+        <div class="bound" id="bound-row"></div>
+        <div class="procs" id="proc-list"></div>
+        <div class="empty" id="proc-empty" hidden></div>
+        <div class="manual" id="manual-box">
+          <span class="row__label">手动绑定</span>
+          <input class="ctl ctl--pid" id="manual-pid" type="text" inputmode="numeric" autocomplete="off" placeholder="输入 PID" title="输入 Java 进程 PID，按回车或点击绑定">
+          <button class="mini-btn" id="btn-manual-bind" title="不依赖自动匹配，直接挂载到指定 PID">绑定</button>
+          <span class="manual__hint">自动匹配不到时直接填 PID</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 调用方式：两个 Tab -->
+    <div class="tabs" role="tablist" aria-label="调用方式">
+      <button class="tab is-active" id="tab-arthas" role="tab" aria-selected="true" data-tab="arthas" title="通过 Arthas 在目标 JVM 内执行 OGNL / vmtool（所有 public 方法，包括 Controller 映射方法）">
+        Arthas 调用 <span class="tab__count" id="count-arthas">0</span>
+      </button>
+      <button class="tab" id="tab-http" role="tab" aria-selected="false" data-tab="http" title="通过 HTTP 请求调用 Spring 接口">
+        HTTP 调用 <span class="tab__count" id="count-http">0</span>
+      </button>
+    </div>
+
+    <!-- 方法（固定在 Tab 下方） + 参数 + 响应 + 预览 + 调用 -->
+    <section class="block" id="call-box">
+      <div class="block" id="method-block">
+        <div class="sec">
+          <span>方法</span>
+          <span class="sec__hint" id="method-count"></span>
+        </div>
+        <div class="card" id="method-card">
+          <div class="empty" id="method-empty">正在读取当前文件…</div>
+          <div id="method-box" hidden style="display:flex;flex-direction:column;gap:8px;min-width:0">
+            <select class="ctl" id="method" title="当前文件中可调用的方法"></select>
+            <div class="sec sec--toggle" id="detail-toggle" role="button" tabindex="0" aria-expanded="false" aria-controls="method-detail">
+              <span class="chev" id="detail-chev">▸</span>
+              <span>方法签名与参数</span>
+              <span class="sec__hint" id="detail-hint">点击展开</span>
+            </div>
+            <div id="method-detail" hidden style="display:flex;flex-direction:column;gap:8px;min-width:0">
+              <div class="file" id="file-line" hidden>
+                <span class="file__cls" id="file-class"></span>
+                <span class="file__name" id="file-name"></span>
+              </div>
+              <div class="sig__meta" id="method-meta"></div>
+              <div class="sig" id="method-sig"></div>
+              <div class="pchips" id="method-params"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 参数：默认展开，可折叠 -->
+      <div class="block" id="params-block">
+        <div class="sec sec--toggle" id="params-toggle" role="button" tabindex="0" aria-expanded="true" aria-controls="params-card">
+          <span class="chev" id="params-chev">▾</span>
+          <span>参数 JSON</span>
+          <span class="sec__hint" id="params-toggle-hint"></span>
+          <button class="tiny-btn" id="btn-template" title="恢复为按方法签名生成的模板">重置模板</button>
+        </div>
+        <div class="card" id="params-card">
+          <textarea class="ctl" id="params" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder='{"id": 1}'></textarea>
+          <div class="hint" id="params-hint"></div>
+          <div class="port-row" id="port-row" hidden>
+            <span class="row__label">应用端口</span>
+            <input class="ctl ctl--port" id="port" type="number" min="1" max="65535" inputmode="numeric" title="应用 HTTP 端口（自动来自项目配置，可改）">
+            <span class="port-row__ctx" id="ctx-path"></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 响应：默认展开，可折叠 -->
+      <div class="block" id="result-block" hidden>
+        <div class="sec sec--toggle" id="result-toggle" role="button" tabindex="0" aria-expanded="true" aria-controls="result-card">
+          <span class="chev" id="result-chev">▾</span>
+          <span>响应</span>
+          <span class="sec__hint" id="result-toggle-hint"></span>
+        </div>
+        <div class="card" id="result-card">
+          <div class="res-head" id="result-head"></div>
+          <div id="result-body"></div>
+        </div>
+      </div>
+
+      <!-- 预览：放在最底部，默认折叠 -->
+      <div class="sec sec--toggle" id="preview-toggle" role="button" tabindex="0" aria-expanded="false" aria-controls="preview-card">
+        <span class="chev" id="preview-chev">▸</span>
+        <span id="preview-label">Arthas 命令预览</span>
+        <span class="sec__hint" id="preview-hint">点击展开</span>
+      </div>
+      <div class="card" id="preview-card" hidden>
+        <div id="preview-box"></div>
+        <div class="chips" id="consumed"></div>
+        <div class="notes" id="notes"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 固定在最下方的调用按钮 -->
+  <div class="ft" id="call-footer" hidden>
+    <div class="hint" id="invoke-hint" hidden></div>
+    <button class="run-btn" id="btn-invoke" disabled>
+      <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1.4v9.2L10.4 6z"/></svg>
+      <span id="btn-invoke-text">调用</span>
+    </button>
+  </div>
+</div>
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
