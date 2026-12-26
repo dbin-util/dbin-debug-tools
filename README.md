@@ -1,6 +1,6 @@
 # dbin-debug-tools for OpenIDEA
 
-在编辑器里直接调用你正在读的方法——把当前工程的 JVM 交给 Arthas 挂上，然后在侧边面板里填一段 JSON 参数，点「调用」。编辑器行号列（IDEA 折叠箭头旁）的每个方法声明行都有可点击的调用按钮（`gutter-actions` 的 `run` 图标），点击后直接打开面板、选中该方法并填入参数模板；方法行同样可通过编辑器右键 **Invoke This Method…** 定位并调用。插件已内置 **Arthas 4.3.6 的 `arthas-boot.jar`**，不需要再配置本机路径。
+在编辑器里直接调用你正在读的方法——把当前工程的 JVM 交给 Arthas 挂上，然后在侧边面板里填一段 JSON 参数，点「调用」。编辑器行号列（IDEA 折叠箭头旁）的每个方法声明行都有可点击的调用按钮（`gutter-actions` 的 `run` 图标），点击后直接打开面板、选中该方法并填入参数模板；方法行同样可通过编辑器右键 **Invoke This Method…** 定位并调用。插件已内置 **完整固定版本的 Arthas 4.3.6 运行时**（启动器 `arthas-boot.jar` 与 `arthas-core.jar`、`arthas-agent.jar`、`arthas-spy.jar`、`arthas-client.jar` 等运行文件，全部取自官方发布包并锁定 SHA-256），不需要配置本机路径，也不会联网下载 Arthas。
 
 - **Arthas 调用** Tab（默认）：列出类里所有可调用的 public 方法——包括 Controller 里的 Spring 映射方法——通过 Arthas 在目标 JVM 进程内执行 `ognl` / `vmtool`，把返回值带回面板。在 Controller 里定位方法时**不会自动走 HTTP**。
 - **HTTP 调用** Tab（可选，仅 Spring MVC 映射）：按声明的映射发出真实的 HTTP 请求；GET 路径模板里的 `{id}` 会自动从 JSON 中识别成路径参数。
@@ -13,7 +13,7 @@
 - **调用超时可调**：设置里的「调用超时时间」（默认 300 秒）同时用于 Arthas `execTimeout`（不再受 Arthas 默认 30 秒强制中断限制）和 HTTP 请求；如果方法执行到**调试断点**导致等待超时，结果里会提示在 IDE 中 Resume 后重试。
 - **HTTP 端口与 context-path 自动识别**：绑定/刷新时通过 Arthas 读取 Spring `Environment` 的 `local.server.port`（`server.port=0` 随机端口也能拿到）或 `server.port`，HTTP Tab 的预览与调用直接使用实际端口；context-path 同样优先取运行期 `server.servlet.context-path` / `server.context-path`（Spring Boot 1.x）。
 
-整个插件由 **Rust（插件逻辑）+ 纯 HTML/CSS/JS 面板（无前端构建链）** 组成，release 版 wasm 约 780 KB（含内置的 148 KB `arthas-boot.jar`）。
+整个插件由 **Rust（插件逻辑）+ 纯 HTML/CSS/JS 面板（无前端构建链）** 组成。为保证 Arthas 运行时版本完全固定、不依赖外网下载，release 版 wasm 约 18.6 MB（含内置的 148 KB `arthas-boot.jar` 与约 17.8 MB 的官方 Arthas 4.3.6 运行时文件）。
 
 ## 怎么用
 
@@ -45,13 +45,50 @@
 - 自动绑定失败（例如 JVM 刚启动完端口还没起来、attach 被临时拒绝）不会再记成"已尝试"，下一次刷新会重试同一个 PID；只有成功绑定或用户主动解绑后才会避免立刻重新绑定。
 - 手动绑定接受任意纯数字 PID：即使 `jps` 不可用 / 被拒绝 / 没有列出该进程也能挂载，此时进程名显示为「手动绑定的 JVM」；面板会标记「手动」徽标。
 
-绑定由 `java -jar <内置 arthas-boot-4.3.6.jar> <pid> --telnet-port 3658 --http-port 8563 --attach-only` 完成。内置 jar 在首次绑定时由插件从 wasm 释放到自己的私有数据目录（`fs.plugin_dir()`，无需额外文件权限）。attach 退出码为 0 时以 HTTP API 探测结果为准，兼容不同版本的输出文案。
+绑定由 `java -jar <内置 arthas-boot-4.3.6.jar> <pid> --arthas-home <插件私有运行时目录> --target-ip 127.0.0.1 --telnet-port 3658 --http-port 8563 --attach-only` 完成。内置启动器与运行时在绑定时由插件从 wasm 释放到自己的私有数据目录（`fs.plugin_dir()`，无需额外文件权限），其中 `arthas-core.jar` 在释放时会核对固定的 SHA-256（见下文「内置 Arthas 运行时来源与校验」）。attach 退出码为 0 时以 HTTP API 探测结果为准，兼容不同版本的输出文案。
 
 **多窗口分别绑定**：插件在 IDE 里是共享的单个实例，但绑定状态按窗口所属工程根目录隔离：两个窗口打开不同工程时，各自绑定自己的 JVM，互不影响；后绑定的窗口如果发现默认 `httpPort`/`telnetPort` 已被另一个窗口的绑定占用，会自动顺延到下一组空闲端口（如 8563/3658 → 8564/3659），并在绑定提示里显示实际端口。同一工程的多个窗口共享同一份绑定。
 
 **抢占已绑定的进程**：如果目标 PID 已经在配置的 `httpPort` 上监听 Arthas（例如上一次会话、另一个插件实例或你自己用 `as.sh` 挂的），插件会通过 `ManagementFactory.getRuntimeMXBean().getName()` 确认这个端口属于目标 PID，然后 `stop` 旧会话并重新 attach 自己的 agent（面板显示「已抢占」徽标，解绑时会正常 `stop`）。如果端口属于**另一个** PID，则拒绝绑定并提示修改 `httpPort`，不会误停别的进程。若旧会话在默认 8563 而 `httpPort` 配成了别的端口，也会在 attach 后探测 8563 并抢占。无法确认归属的会话维持原来的行为：复用现有会话（`attachedByUs=false`，解绑不停它）。**解绑时只有本插件自己挂上去的 agent 才会收到 `stop`**。解绑过的 PID 不会被同一插件实例立刻重新自动绑定。
 
-> 说明：内置的是 Arthas 启动器 `arthas-boot.jar`（148 KB）。如果本机 `~/.arthas/lib/4.3.6` 已有完整 Arthas 会直接复用；首次使用时会由 arthas-boot 按需拉取对应版本的 Arthas 运行包。
+> 说明：插件固定使用内置的 Arthas 4.3.6 启动器与完整运行时，始终显式传入 `--arthas-home` 指向插件私有数据目录下的 `arthas-runtime-4.3.6/`。按 Arthas `Bootstrap` 的启动逻辑，只要 `--arthas-home` 非空就直接校验并进入该目录，**完全跳过** `~/.arthas/lib` 查找、远程查询最新版本（`arthas.aliyun.com`）与下载分支。插件既不读取也不修改你的 `~/.arthas` 目录，挂载过程没有任何外网访问（Arthas 监听地址也显式固定为 `--target-ip 127.0.0.1`）。
+
+### 内置 Arthas 运行时来源与校验
+
+所有 Arthas 文件原封不动取自官方 Maven Central 构件 **`com.taobao.arthas:arthas-packaging:4.3.6`（分类器 `bin`）**：
+
+- 官方地址：`https://repo1.maven.org/maven2/com/taobao/arthas/arthas-packaging/4.3.6/arthas-packaging-4.3.6-bin.zip`
+- zip 固定 SHA-256（与 Maven Central 官方 `.sha256` 文件一致）：`5b115d84a740073d61d456c950a357c60513ffb527df1a73e4f838627c653b97`
+
+`assets/` 中各文件及固定 SHA-256：
+
+| 文件 | 大小（字节） | SHA-256 |
+| --- | --- | --- |
+| `arthas-boot.jar` | 148,029 | `88e6c30beec6d9bb22a0e527a5d696add8a03e052d8541d58f04939b04322759` |
+| `arthas-core.jar` | 17,320,234 | `08eef37c45ecc29b1de8c0c0cac9827c0d8eea1051bf69df2330a45e02ff18bf` |
+| `arthas-agent.jar` | 8,541 | `fe8e41afd399652788b2fd511c889a371256ff0b473b97a54ac7f004ce93ae3f` |
+| `arthas-spy.jar` | 5,872 | `9b3491e82510f52031089c4691a44136f89afeae569804b6a23cc915fc36f91e` |
+| `arthas-client.jar` | 437,537 | `26fcbb608233f4989a54ae49e5affaf0e791845cf26a374304a6b39205fd9e4c` |
+| `logback.xml` | 2,020 | `e038b9c097cf0fe801483c65871565f6d120c1365c4d55b65666b05d533f7445` |
+| `arthas.properties` | 976 | `74b8083c189078f5f294596fbcc4014cc483db95635927b8f37691eadddf6270` |
+
+这些文件在编译时通过 `include_bytes!` 嵌入已签名的 `dist/plugin.wasm`，因此运行时内容随插件包一起被签名保护。释放与校验流程（全部在插件私有数据目录 `fs.plugin_dir()` 内完成）：
+
+1. `arthas-core.jar` 为 16.51 MiB，略超宿主 `fs.write-bytes` 单次 16 MiB 的写入上限，因此插件把内存中的原始字节在内存里切为两段（8 MiB + 约 8.51 MiB），分两次 `fs.write-bytes` 写到私有目录的临时分片文件。
+2. 插件用已有的 `process:java` 权限执行 `java -cp <插件私有目录> ExtractArthasCore <运行时目录> <分片1> <分片2> <固定SHA-256>`：这个小工具（源码 `tools/ExtractArthasCore.java`，无任何第三方依赖、不访问网络）在私有目录内把两段拼成 `arthas-core.jar`，**只有算出的 SHA-256 等于固定值才原子重命名生效**，随后删除分片；若已有缓存的 `arthas-core.jar`，同样先核对 SHA-256 再复用。若运行时目录或缓存校验失败，绑定直接报错中止，不会退化为联网下载。
+3. `arthas-agent.jar`、`arthas-spy.jar`、`arthas-client.jar`、`logback.xml`、`arthas.properties` 由 Rust 侧每次绑定时直接写入已存在的运行时目录，内容始终与内嵌固定字节一致。
+
+可复现验证（需要 JDK 8+ 的 `javac` 与 Python 3）：
+
+```sh
+# 1) 核对并重新生成 assets/（脚本会先校验 zip 与每个成员的 SHA-256，再用 javac 编译工具类）
+curl -fLO https://repo1.maven.org/maven2/com/taobao/arthas/arthas-packaging/4.3.6/arthas-packaging-4.3.6-bin.zip
+python3 scripts/prepare_arthas_runtime.py arthas-packaging-4.3.6-bin.zip
+
+# 2) 单独验证 ExtractArthasCore.class 与源码字节级一致
+javac -Xlint:-options --release 8 -encoding UTF-8 -d /tmp/extract-check tools/ExtractArthasCore.java
+cmp /tmp/extract-check/ExtractArthasCore.class assets/ExtractArthasCore.class
+```
 
 ### 方法分类与参数规则
 
@@ -105,16 +142,15 @@ Arthas 调用的参数映射：
 | `editor.read` | 读取当前编辑器文本与光标位置，用来识别类、方法和映射；不写编辑器 |
 | `project.read` | 读取 `pom.xml` / `application.yml` 和源码，推断构建名、主类、端口、context-path |
 | `process:jps` | 执行 `jps -lvm` 列出本机 JVM |
-| `process:java` | 执行 `java -jar <内置 arthas-boot-4.3.6.jar> <pid> --attach-only` 挂载 Arthas，以及 `stop` |
-| `net:127.0.0.1` | 访问本机 `127.0.0.1`：Arthas HTTP API（`POST /api`）与被调用的应用端口 |
+| `process:java` | 首次释放运行时时执行 `java -cp <私有目录> ExtractArthasCore ...`（本地拼接并校验内置 `arthas-core.jar` 的固定 SHA-256，不访问网络）；以及执行 `java -jar <内置 arthas-boot-4.3.6.jar> <pid> --arthas-home <私有运行时目录> --target-ip 127.0.0.1 ... --attach-only` 挂载 Arthas |
 
-除此之外不访问网络、不读取工程外文件；唯一的磁盘写入是把内置的 `arthas-boot-4.3.6.jar` 释放到插件自己的私有数据目录（API 1.3 `fs.plugin_dir()`，用于 `java -jar` 启动）。
+除此之外不访问网络、不读取工程外文件；唯一的磁盘写入是在插件自己的私有数据目录（API 1.3 `fs.plugin_dir()`，无需 `fs.*` 权限）内释放内置的 `arthas-boot-4.3.6.jar`、`ExtractArthasCore.class` 与 `arthas-runtime-4.3.6/` 运行时文件（以及释放过程中的临时分片，拼接成功后自动删除）。解绑 `stop` 通过 `127.0.0.1` 的 Arthas HTTP API 完成。
 
 ## 设置
 
 `Settings › Plugins › dbin-debug-tools`（`settings.schema.json`，配置项标题、分组与说明均为中文）。
 
-> 安全说明：启动器固定使用插件内置的 Arthas 4.3.6 启动器（`assets/arthas-boot.jar`，由 wasm 释放到插件私有数据目录），**不提供"自定义 JAR 路径"设置**。插件设置按当前工程解析，若允许工程配置指定可执行 JAR，打开不可信工程时就可能以 IDE 用户权限执行任意 JAR。
+> 安全说明：启动器与 Arthas 运行时都固定使用插件内置的 Arthas 4.3.6（由 wasm 释放到插件私有数据目录，挂载时显式传 `--arthas-home`），**不提供"自定义 JAR 路径"设置**，也不会让 `arthas-boot` 联网查询或下载运行时。插件设置按当前工程解析，若允许工程配置指定可执行 JAR 或运行时目录，打开不可信工程时就可能以 IDE 用户权限执行任意代码。
 
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
@@ -167,40 +203,40 @@ webview/index.html      ←→  src/lib.rs (Plugin / Views / LanguageFeatures)
 
 ```sh
 rustup target add wasm32-wasip2
-cargo test                                   # 97 个单元测试，基于 SDK 的 MockHost
+cargo test                                   # 109 个单元测试，基于 SDK 的 MockHost
 openidea-plugin build                        # → dist/plugin.wasm，并执行 check
 openidea-plugin link                         # 把当前目录链接进 IDE，改完 Settings › Plugins › Reload
 ```
 
-`dist/plugin.wasm` 已包含一份 release 构建产物（`opt-level = "s"` + LTO + strip，约 640 KB，含内置 Arthas 启动器），可以直接被 `openidea-plugin link` / IDE 读取。依赖版本固定在 `Cargo.lock`，SDK 为 `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.39" }`；本机若拉取 GitHub 较慢，可在 `~/.cargo/config.toml` 配置镜像，或在有 SDK 源码时把依赖换成 `path`。
+`dist/plugin.wasm` 已包含一份 release 构建产物（`opt-level = "s"` + LTO + strip，约 18.6 MB，含内置 Arthas 4.3.6 启动器与完整固定运行时），可以直接被 `openidea-plugin link` / IDE 读取。依赖版本固定在 `Cargo.lock`，SDK 为 `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.39" }`；本机若拉取 GitHub 较慢，可在 `~/.cargo/config.toml` 配置镜像，或在有 SDK 源码时把依赖换成 `path`（gutter-actions 等接口需使用 v0.1.63 SDK 源码编译，仓库 `engines.openidea` 声明为 `^1.4`）。
 
 ### 打包成 `.oiplugin`
 
 日常改完代码后重新打包，用仓库里的 `scripts/pack.py`（只依赖 Python 3 标准库）：
 
 ```sh
-cd /Users/dbin/project/openSource/openidea-arthas-invoke
+# 在仓库根目录执行：
 python3 scripts/pack.py --build   # 编译 wasm（cargo build --release --target wasm32-wasip2）→ 复制到 dist/plugin.wasm → 打包
 python3 scripts/pack.py           # 不改 Rust 代码、只改了页面/清单/README 时，直接用现有 dist/plugin.wasm 重打
 ```
 
-脚本会从 `plugin.toml` 读取 `id`、`version`、`wasm`、图标、`web` 页面所在的整个目录（`webview/index.html`、`style.css`、`app.js`）和 `settings.schema.json`，额外带上 `LICENSE` 与 `README.md`，输出 `<id>-<version>.oiplugin`；同时校验所有命令/视图 id 为小写、菜单/快捷键/激活事件引用的 id 都存在，并在 `dist/plugin.wasm` 比 `src/`、`webview/` 或 `plugin.toml` 旧时给出警告。需要签名时用官方 CLI：
+脚本会从 `plugin.toml` 读取 `id`、`version`、`wasm`、图标、`web` 页面所在的整个目录（`webview/index.html`、`style.css`、`app.js`）和 `settings.schema.json`，额外带上 `LICENSE` 与 `README.md`，输出 `<id>-<version>.oiplugin`；同时校验所有命令/视图 id 为小写、菜单/快捷键/激活事件引用的 id 都存在，并在 `dist/plugin.wasm` 比 `src/`、`webview/`、`assets/` 或 `plugin.toml` 旧时给出警告。`assets/` 里的运行时文件已嵌入 wasm，不单独放进 zip。需要签名时用官方 CLI：
 
 OpenIDEA 的插件包是一个 zip，文件名为 `<id>-<version>.oiplugin`，根目录直接放 `plugin.toml` 以及它引用的文件（组件 `dist/plugin.wasm`、`webview/` 目录下的页面、图标、`settings.schema.json`）和 `LICENSE` / `README.md`。用官方命令行工具：
 
 ```sh
-openidea-plugin pack . --key dbin.key --publisher dbin   # → dbin.debug-tools-0.3.6.oiplugin（带签名）
+openidea-plugin pack . --key dbin.key --publisher dbin   # → dbin.debug-tools-0.3.8.oiplugin（带签名）
 openidea-plugin pack .                                     # 不带 --key 生成未签名包
-openidea-plugin check dbin.debug-tools-0.3.6.oiplugin  # 按“从文件安装”的流程校验
+openidea-plugin check dbin.debug-tools-0.3.8.oiplugin  # 按“从文件安装”的流程校验
 openidea-plugin index market/ --publisher dbin --name "dbin" --key dbin.key  # 生成市场 index.json
 ```
 
 - `--key` 与 `--publisher` 必须成对出现，且 `publisher` 必须是插件 id 的前缀（本插件要求发布者 `dbin`，即插件 id `dbin.debug-tools` 的前缀）。未签名包也能用“Install Plugin from Package File…”安装，IDE 会提示未签名。
 - 签名内容是 Ed25519 的 `openidea-plugin/1\n<id>\n<version>\n<digest>`，`digest` 为包内文件的 BLAKE3 摘要（详见 `crates/ide-extension/src/package.rs`）。
-- 本机没有 `openidea-plugin` 可执行文件时，可直接按上述结构用 zip 打未签名包；仓库根目录的 `dbin.debug-tools-0.3.6.oiplugin` 就是这样生成的（已列入 `.gitignore`，不进版本库）。
+- 不带 `--key` 直接运行 `python3 scripts/pack.py` 也会按上述结构生成未签名 `.oiplugin`（已列入 `.gitignore`，不进版本库）。
 - 安装：IDE 中 **Settings › Plugins › Install Plugin from Package File…** 选择 `.oiplugin`，确认列出的权限即可；或者用 **Install from Disk…** 选择项目文件夹。
 
-测试覆盖：Java 解析（注释/文本块/泛型/注解）、映射与路径拼接、参数分类与模板、HTTP 构造（路径变量、必填校验、query/body/header、编码）、OGNL 字面量与命令构造、映射方法在 Arthas Tab 的调用构造、Spring 回退命令（缺类 / 空实例 → 按 bean 名、按类型、`createBean` 新建实例、无 Spring 时用线程上下文类加载器新建实例；方法自身异常不重试；全部失败给出提示）、接口方法（无 `public` 修饰）列出、Set/char/UUID/时间/枚举/POJO 数组等参数字面量、框架注入参数提示、项目识别（按 active profile 读取 `application-{profile}.yml`、Boot 1.x `server.context-path`、`pom.xml` 的 `start-class`、`*Server` 主类）、运行期 context-path 探测与优先级、返回值 JSON 包装表达式（Jackson 探测成功/失败、主路径与回退路径的 `json_command`）、对象返回值 JSON 解析与字符串 JSON 格式化、运行时端口探测（`local.server.port` / `server.port` / 刷新后重试 / 端口优先级）、超时设置与 `execTimeout` 透传、超时映射为断点提示、项目信号识别、`jps` 打分与自动绑定唯一性、手动 PID 绑定（含 jps 缺失 / PID 不在列表）、自动绑定失败重试、已有 Arthas 会话的抢占与其它 PID 占用端口的拒绝、内置 Arthas 启动器释放、忽略工程配置里的自定义 JAR 路径、attach 成功/跳过/失败、Arthas API 错误透传、解绑只停自己的 agent、端口优先级、`tab`/`methodId` 回显等。
+测试覆盖：Java 解析（注释/文本块/泛型/注解）、映射与路径拼接、参数分类与模板、HTTP 构造（路径变量、必填校验、query/body/header、编码）、OGNL 字面量与命令构造、映射方法在 Arthas Tab 的调用构造、Spring 回退命令（缺类 / 空实例 → 按 bean 名、按类型、`createBean` 新建实例、无 Spring 时用线程上下文类加载器新建实例；方法自身异常不重试；全部失败给出提示）、接口方法（无 `public` 修饰）列出、Set/char/UUID/时间/枚举/POJO 数组等参数字面量、框架注入参数提示、项目识别（按 active profile 读取 `application-{profile}.yml`、Boot 1.x `server.context-path`、`pom.xml` 的 `start-class`、`*Server` 主类）、运行期 context-path 探测与优先级、返回值 JSON 包装表达式（Jackson 探测成功/失败、主路径与回退路径的 `json_command`）、对象返回值 JSON 解析与字符串 JSON 格式化、运行时端口探测（`local.server.port` / `server.port` / 刷新后重试 / 端口优先级）、超时设置与 `execTimeout` 透传、超时映射为断点提示、项目信号识别、`jps` 打分与自动绑定唯一性、手动 PID 绑定（含 jps 缺失 / PID 不在列表）、自动绑定失败重试、已有 Arthas 会话的抢占与其它 PID 占用端口的拒绝、内置 Arthas 启动器与完整运行时释放、内置文件固定 SHA-256 校验、`--arthas-home` 与 `--target-ip 127.0.0.1` 参数透传、忽略工程配置里的自定义 JAR 路径、attach 成功/跳过/失败、Arthas API 错误透传、解绑只停自己的 agent、端口优先级、`tab`/`methodId` 回显等。
 
 ## 目录
 
@@ -224,13 +260,17 @@ src/analysis/                【功能目录】源码与工程解析
   spring.rs                  Spring 映射 → Endpoint、参数、HTTP / OGNL 双模板、bean 名
   project.rs                 项目识别（构建名、主类、端口、context-path）
 src/arthas/                  【功能目录】Arthas 交互
-  mod.rs                     jps/scoring/attach/HTTP API、端口 PID 识别、内置 arthas-boot.jar 释放
+  mod.rs                     jps/scoring/attach/HTTP API、端口 PID 识别、内置启动器与固定运行时释放校验
 src/tests.rs                 端到端测试（MockHost 驱动 handle / run_command / gutter_actions / render）
 webview/index.html           面板结构（Web 视图页面，相对引用同目录的 style.css / app.js）
 webview/style.css            面板样式（跟随明暗主题）
 webview/app.js               面板脚本（Arthas / HTTP 两个 Tab，默认 Arthas）
-assets/arthas-boot.jar       内置 Arthas 4.3.6 启动器（编译时用 include_bytes! 嵌入 wasm）
-icons/arthas.svg             插件图标
+assets/                      内置 Arthas 4.3.6 官方运行时文件（boot/core/agent/spy/client.jar、logback.xml、
+                             arthas.properties）与预编译 ExtractArthasCore.class（全部嵌入 wasm）
+tools/ExtractArthasCore.java 运行时 core 分片拼接与 SHA-256 校验小工具源码（Java 8 字节码）
+scripts/prepare_arthas_runtime.py  从官方 zip 校验并重建 assets/、编译工具类的脚本
+scripts/pack.py              纯 Python 未签名打包脚本
+icons/icon.svg               插件图标
 dist/plugin.wasm             预构建产物（git 忽略）
 ```
 
@@ -238,7 +278,7 @@ dist/plugin.wasm             预构建产物（git 忽略）
 
 - 只解析 Java 源文件（文本解析，不是完整编译器）：不处理方法重载的精确区分、继承来的映射注解、运行时组合的路径（如 `WebMvcConfigurer` 里额外注册的前缀）。
 - Arthas 调用（OGNL / vmtool）实例方法优先取 `--limit 1` 的第一个实例；类未加载或没有实例时依次回退：Spring `ApplicationContext` 按 bean 名、按类型查找 Bean，再退到 `createBean` 创建实例（带依赖注入），非 Spring 应用则用线程上下文类加载器 `newInstance()` 新建实例（不做依赖注入）。
-- 内置的是 Arthas 启动器；本机 `~/.arthas/lib/4.3.6` 不存在时，首次挂载需要联网让 arthas-boot 拉取 Arthas 运行包。
+- 为保证运行时版本固定且不联网下载，插件包体积约 18 MB；首次绑定会把约 17.8 MB 的内置运行时释放到插件私有数据目录（`fs.plugin_dir()`），并运行一次本地 Java 校验工具拼接 `arthas-core.jar`（需本机 PATH 中有 `java`，与 Arthas attach 的要求一致）。之后绑定会复用已校验的运行时目录。
 - 目标应用和 Arthas 端口都假定在本机 `127.0.0.1`；远程进程、非 HTTP 协议不在此插件范围内。
 - Arthas 端口冲突时可在设置里修改 `httpPort` / `telnetPort`；不同窗口的绑定会自动错开端口，同 PID 的已有会话会自动抢占，其它 PID 占用时会报错而不是误停。
 - 对象返回值要序列化成 JSON 依赖目标应用（或其类加载器）里有 Jackson；没有时退回 Arthas 原始对象文本。`LocalDateTime` 等类型在没有注册对应模块的极简环境里会按 Jackson 默认规则序列化（例如字段数组）。
@@ -247,35 +287,3 @@ dist/plugin.wasm             预构建产物（git 忽略）
 ## Licence
 
 MIT。
-
-
-
-
-
-## 方式一：用 scripts/[pack.py](https://pack.py)（推荐，无需 openidea-plugin 命令）
-
-我已经添加了这个脚本并实际运行通过，它只依赖 Python 3 标准库。
-
-sh
-
-cd /Users/dbin/project/openSource/openidea-arthas-invoke
-
-\# 改了 Rust 代码（src/）后：编译 wasm → 复制到 dist/plugin.wasm → 打包
-
-python3 scripts/[pack.py](https://pack.py) --build
-
-\# 只改了页面、plugin.toml、README 等：直接用现有 wasm 重新打包
-
-python3 scripts/[pack.py](https://pack.py)
-
-
-
-## 方式二：用官方 CLI（需要签名或发布时）
-
-sh
-
-openidea-plugin build                                          # 编译 wasm 并校验
-
-openidea-plugin pack . --key <publisher>.key --publisher dbin  # 生成带 SIGNATURE.json 的签名包
-
-openidea-plugin check dbin.debug-tools-0.3.6.oiplugin       # 按安装流程校验

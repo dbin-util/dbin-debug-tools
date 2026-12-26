@@ -7,3 +7,6 @@
 
 # Publisher signing keys stay on the machine that signs.
 *.key
+
+# Local IDE metadata.
+.openidea/

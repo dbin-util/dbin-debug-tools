@@ -196,8 +196,9 @@ impl DbinDebugTools {
                 arthas::stop(old.http_port);
             }
         }
-        // 始终使用插件内置的 arthas-boot.jar，不接受工程配置指定可执行 JAR。
-        let jar = arthas::ensure_bundled_jar()?;
+        // 始终使用插件内置启动器与固定版本的内置运行时目录，不接受工程配置指定 JAR，
+        // 也不让 arthas-boot 联网查询/下载“最新”运行时。
+        let (jar, runtime_home) = arthas::ensure_bundled_runtime()?;
 
         let key = window_key(ctx);
         let (telnet_port, http_port) = self.pick_ports(&key, pid, &s)?;
@@ -221,7 +222,7 @@ impl DbinDebugTools {
             }
         }
 
-        let mut attached = arthas::attach(&jar, pid, telnet_port, http_port)?;
+        let mut attached = arthas::attach(&jar, &runtime_home, pid, telnet_port, http_port)?;
         if !arthas::probe(http_port) {
             // JVM 可能在其他地方启动的默认端口上仍留有 Arthas agent；停掉它以便我们在自己的端口上挂载。
             let default_http = 8563;
@@ -230,7 +231,7 @@ impl DbinDebugTools {
                 && arthas::pid_on_port(default_http).as_deref() == Some(pid)
             {
                 take_over_port(default_http);
-                attached = arthas::attach(&jar, pid, telnet_port, http_port)?;
+                attached = arthas::attach(&jar, &runtime_home, pid, telnet_port, http_port)?;
                 took_over = true;
             }
         }

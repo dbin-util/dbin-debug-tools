@@ -24,9 +24,33 @@ pub struct Target {
 pub const BUNDLED_BOOT_VERSION: &str = "4.3.6";
 const BUNDLED_BOOT_JAR: &[u8] = include_bytes!("../../assets/arthas-boot.jar");
 
+/// 固定版本的内置 Arthas 运行时文件，全部逐字节取自官方发行 zip
+/// `com.taobao.arthas:arthas-packaging:4.3.6:bin`（SHA-256 见 README 与单测）。
+/// 编译期随 `include_bytes!` 嵌入签名组件，挂载时不访问任何外部网络。
+const BUNDLED_CORE_JAR: &[u8] = include_bytes!("../../assets/arthas-core.jar");
+const BUNDLED_AGENT_JAR: &[u8] = include_bytes!("../../assets/arthas-agent.jar");
+const BUNDLED_SPY_JAR: &[u8] = include_bytes!("../../assets/arthas-spy.jar");
+const BUNDLED_CLIENT_JAR: &[u8] = include_bytes!("../../assets/arthas-client.jar");
+const BUNDLED_LOGBACK_XML: &[u8] = include_bytes!("../../assets/logback.xml");
+const BUNDLED_ARTHAS_PROPS: &[u8] = include_bytes!("../../assets/arthas.properties");
+
+/// 官方 `arthas-core.jar` 的固定 SHA-256，释放时由校验器强制核对。
+pub const BUNDLED_CORE_SHA256: &str = "08eef37c45ecc29b1de8c0c0cac9827c0d8eea1051bf69df2330a45e02ff18bf";
+
+/// 宿主 `fs.write-bytes` 单次上限为 16 MiB，而官方 `arthas-core.jar` 为 16.51 MiB。
+/// 因此按 8 MiB 切成两段分别写入插件私有目录，再由自带的极简 Java 校验器拼接。
+const CORE_PART1_LEN: usize = 8 * 1024 * 1024;
+const EXTRACTOR_CLASS_NAME: &str = "ExtractArthasCore";
+const EXTRACTOR_CLASS_BYTES: &[u8] = include_bytes!("../../assets/ExtractArthasCore.class");
+
 /// 内置 jar 在插件数据目录中的文件名。
 pub fn bundled_jar_name() -> String {
     format!("arthas-boot-{BUNDLED_BOOT_VERSION}.jar")
+}
+
+/// 固定运行时目录在插件数据目录下的文件夹名。
+pub fn runtime_dir_name() -> String {
+    format!("arthas-runtime-{BUNDLED_BOOT_VERSION}")
 }
 
 /// 确保内置 `arthas-boot.jar` 存在于插件私有目录（API 1.3 `fs.plugin-dir`，
@@ -43,6 +67,114 @@ pub fn ensure_bundled_jar() -> Result<String, String> {
             .map_err(|e| format!("无法写出内置 arthas-boot.jar（{}）：{e}", BUNDLED_BOOT_VERSION))?;
     }
     Ok(path)
+}
+
+/// 确保内置固定版本 Arthas 运行时完整存在于插件私有目录，返回 `(arthas-boot.jar 路径, arthas-home 目录)`。
+/// 之后挂载始终传 `--arthas-home <runtime_dir>`，使 `arthas-boot` 直接进入 `verifyArthasHome`
+/// 分支，绝不查询 `arthas.aliyun.com`、也不下载或解析其它版本。
+pub fn ensure_bundled_runtime() -> Result<(String, String), String> {
+    let jar = ensure_bundled_jar()?;
+    let dir = host::fs::plugin_dir().map_err(|e| format!("无法获取插件数据目录：{e}"))?;
+    let base = dir.trim_end_matches(['/', '\\']).to_owned();
+    let runtime_dir = format!("{base}/{}", runtime_dir_name());
+    let core_path = format!("{runtime_dir}/arthas-core.jar");
+    let part1_path = format!("{base}/arthas-core-{BUNDLED_BOOT_VERSION}.part1");
+    let part2_path = format!("{base}/arthas-core-{BUNDLED_BOOT_VERSION}.part2");
+    let helper_path = format!("{base}/{EXTRACTOR_CLASS_NAME}.class");
+
+    let helper_ok = host::fs::stat(&helper_path)
+        .map(|s| s.size == EXTRACTOR_CLASS_BYTES.len() as u64)
+        .unwrap_or(false);
+    if !helper_ok {
+        host::fs::write_bytes(&helper_path, EXTRACTOR_CLASS_BYTES)
+            .map_err(|e| format!("无法写出内置运行时校验器：{e}"))?;
+    }
+
+    // 已有缓存仍交给校验器核对 SHA-256；只有缺失或大小不对时才重新写出两段字节。
+    let core_size_ok = host::fs::stat(&core_path)
+        .map(|s| s.size == BUNDLED_CORE_JAR.len() as u64)
+        .unwrap_or(false);
+    if !core_size_ok {
+        let (part1, part2) = BUNDLED_CORE_JAR.split_at(CORE_PART1_LEN);
+        host::fs::write_bytes(&part1_path, part1)
+            .map_err(|e| format!("无法写出内置 arthas-core 分片 1：{e}"))?;
+        host::fs::write_bytes(&part2_path, part2)
+            .map_err(|e| format!("无法写出内置 arthas-core 分片 2：{e}"))?;
+    }
+
+    // 参数全部来自插件私有目录常量，不接受任何工程配置或用户输入；只使用已有的 process:java 权限。
+    let args: Vec<String> = vec![
+        "-cp".to_owned(),
+        base.clone(),
+        EXTRACTOR_CLASS_NAME.to_owned(),
+        runtime_dir.clone(),
+        part1_path,
+        part2_path,
+        BUNDLED_CORE_SHA256.to_owned(),
+    ];
+    run_core_extractor(&args)?;
+    let extracted_ok = host::fs::stat(&core_path)
+        .map(|s| s.size == BUNDLED_CORE_JAR.len() as u64)
+        .unwrap_or(false);
+    if !extracted_ok {
+        return Err("内置 arthas-core.jar 释放后不存在或大小不符".to_owned());
+    }
+
+    // 运行时目录已由上面的工具创建；其余单文件均远小于 16 MiB，直接写入。
+    let small_files: [(&str, &[u8]); 5] = [
+        ("arthas-agent.jar", BUNDLED_AGENT_JAR),
+        ("arthas-spy.jar", BUNDLED_SPY_JAR),
+        ("arthas-client.jar", BUNDLED_CLIENT_JAR),
+        ("logback.xml", BUNDLED_LOGBACK_XML),
+        ("arthas.properties", BUNDLED_ARTHAS_PROPS),
+    ];
+    for (name, bytes) in small_files {
+        let path = format!("{runtime_dir}/{name}");
+        // 每次绑定都重写这些小文件，保证内容始终与签名包内嵌的固定版本字节一致
+        //（不做仅按文件大小判断的缓存复用）。
+        host::fs::write_bytes(&path, bytes).map_err(|e| format!("无法写出内置 {name}：{e}"))?;
+    }
+    Ok((jar, runtime_dir))
+}
+
+#[cfg(not(test))]
+fn run_core_extractor(args: &[String]) -> Result<(), String> {
+    let output = host::run_process("java", args, None)
+        .map_err(|e| format!("无法运行 java 释放内置 Arthas 运行时（需要 process:java 权限）：{e}"))?;
+    if output.status == Some(0) {
+        return Ok(());
+    }
+    let combined = strip_ansi(&format!("{}\n{}", output.stdout, output.stderr));
+    Err(format!("内置 Arthas 运行时释放或校验失败（退出码 {:?}）：{}", output.status, tail(&combined, 300)))
+}
+
+/// 单元测试接缝：mock 宿主不允许在 `on_process` 回调内重入 fs 写入，且测试不应依赖本机 JVM。
+/// 默认行为在宿主 fs 虚拟文件系统里放入官方 core jar，并记录参数供测试断言。
+#[cfg(test)]
+thread_local! {
+    static EXTRACTOR_CALLS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static EXTRACTOR_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn run_core_extractor(args: &[String]) -> Result<(), String> {
+    EXTRACTOR_CALLS.with(|c| c.borrow_mut().push(args.to_vec()));
+    if let Some(msg) = EXTRACTOR_FAILURE.with(|f| f.get()) {
+        return Err(format!("内置 Arthas 运行时释放或校验失败：{msg}"));
+    }
+    host::fs::write_bytes(&format!("{}/arthas-core.jar", args[3]), BUNDLED_CORE_JAR)
+        .map_err(|e| format!("测试写入模拟 core 失败：{e}"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_extractor_calls() -> Vec<Vec<String>> {
+    EXTRACTOR_CALLS.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_extractor_calls() {
+    EXTRACTOR_CALLS.with(|c| c.borrow_mut().clear());
+    EXTRACTOR_FAILURE.with(|f| f.set(None));
 }
 
 impl Target {
@@ -172,11 +304,12 @@ pub struct Attached {
     pub already: bool,
 }
 
-/// 运行 `java -jar <jar> <pid> --telnet-port <t> --http-port <h> --attach-only`。
-pub fn attach(jar: &str, pid: &str, telnet_port: u16, http_port: u16) -> Result<Attached, String> {
+/// 运行 `java -jar <jar> <pid> --arthas-home <dir> --target-ip 127.0.0.1 --telnet-port <t> --http-port <h> --attach-only`。
+pub fn attach(jar: &str, runtime_home: &str, pid: &str, telnet_port: u16, http_port: u16) -> Result<Attached, String> {
     let jar = jar.trim();
-    if jar.is_empty() {
-        return Err("请先在 Settings › Plugins › dbin-debug-tools 里配置 arthas-boot.jar 的路径".to_owned());
+    let runtime_home = runtime_home.trim();
+    if jar.is_empty() || runtime_home.is_empty() {
+        return Err("内置 Arthas 启动器或运行时目录路径为空".to_owned());
     }
     if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("PID 不合法：{pid}"));
@@ -185,6 +318,10 @@ pub fn attach(jar: &str, pid: &str, telnet_port: u16, http_port: u16) -> Result<
         "-jar".to_owned(),
         jar.to_owned(),
         pid.to_owned(),
+        "--arthas-home".to_owned(),
+        runtime_home.to_owned(),
+        "--target-ip".to_owned(),
+        "127.0.0.1".to_owned(),
         "--telnet-port".to_owned(),
         telnet_port.to_string(),
         "--http-port".to_owned(),
@@ -573,6 +710,110 @@ mod tests {
         assert_eq!(ensure_bundled_jar().unwrap(), path);
     }
 
+    /// 纯 Rust 的 SHA-256（仅测试用），避免单测依赖外部命令或新增 crate。
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for block in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+                (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(v);
+            }
+        }
+        h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+
+    #[test]
+    fn bundled_runtime_assets_are_the_pinned_official_arthas_436_files() {
+        assert_eq!(BUNDLED_BOOT_VERSION, "4.3.6");
+        assert_eq!(sha256_hex(BUNDLED_BOOT_JAR), "88e6c30beec6d9bb22a0e527a5d696add8a03e052d8541d58f04939b04322759");
+        assert_eq!(BUNDLED_CORE_JAR.len(), 17_320_234);
+        assert_eq!(sha256_hex(BUNDLED_CORE_JAR), BUNDLED_CORE_SHA256);
+        assert_eq!(sha256_hex(BUNDLED_AGENT_JAR), "fe8e41afd399652788b2fd511c889a371256ff0b473b97a54ac7f004ce93ae3f");
+        assert_eq!(sha256_hex(BUNDLED_SPY_JAR), "9b3491e82510f52031089c4691a44136f89afeae569804b6a23cc915fc36f91e");
+        assert_eq!(sha256_hex(BUNDLED_CLIENT_JAR), "26fcbb608233f4989a54ae49e5affaf0e791845cf26a374304a6b39205fd9e4c");
+        assert_eq!(sha256_hex(BUNDLED_LOGBACK_XML), "e038b9c097cf0fe801483c65871565f6d120c1365c4d55b65666b05d533f7445");
+        assert_eq!(sha256_hex(BUNDLED_ARTHAS_PROPS), "74b8083c189078f5f294596fbcc4014cc483db95635927b8f37691eadddf6270");
+        // 拆分的两段都远小于宿主单次写入 16 MiB 的上限。
+        let (p1, p2) = BUNDLED_CORE_JAR.split_at(CORE_PART1_LEN);
+        assert!(p1.len() < 16 * 1024 * 1024 && p2.len() < 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn bundled_runtime_is_released_and_verified_in_plugin_private_dir() {
+        let pre = openidea_plugin::mock::MockHost::install();
+        let runtime_fs_read = format!("fs.read:{}/{}", host::fs::plugin_dir().unwrap(), runtime_dir_name());
+        let _host = pre.with_capabilities(&["process:java", runtime_fs_read.as_str()]);
+        test_clear_extractor_calls();
+        let (jar, runtime_dir) = ensure_bundled_runtime().unwrap();
+        assert!(jar.ends_with(&bundled_jar_name()), "{jar}");
+        assert!(runtime_dir.ends_with(&runtime_dir_name()), "{runtime_dir}");
+        let plugin_dir = host::fs::plugin_dir().unwrap();
+        assert!(runtime_dir.starts_with(&plugin_dir), "runtime must live under plugin_dir");
+
+        let calls = test_extractor_calls();
+        assert_eq!(calls.len(), 1);
+        let args = &calls[0];
+        assert_eq!(args[0], "-cp");
+        assert_eq!(args[1], plugin_dir);
+        assert_eq!(args[2], "ExtractArthasCore");
+        assert_eq!(args[3], runtime_dir);
+        assert_eq!(args[6], BUNDLED_CORE_SHA256);
+
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/arthas-core.jar")).unwrap().size, BUNDLED_CORE_JAR.len() as u64);
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/arthas-agent.jar")).unwrap().size, BUNDLED_AGENT_JAR.len() as u64);
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/arthas-spy.jar")).unwrap().size, BUNDLED_SPY_JAR.len() as u64);
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/arthas-client.jar")).unwrap().size, BUNDLED_CLIENT_JAR.len() as u64);
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/logback.xml")).unwrap().size, BUNDLED_LOGBACK_XML.len() as u64);
+        assert_eq!(host::fs::stat(&format!("{runtime_dir}/arthas.properties")).unwrap().size, BUNDLED_ARTHAS_PROPS.len() as u64);
+
+        // 第二次调用复用私有目录，仍会走 SHA-256 校验，不经过外部 shell 或工程路径。
+        test_clear_extractor_calls();
+        let (_, runtime_dir2) = ensure_bundled_runtime().unwrap();
+        assert_eq!(runtime_dir2, runtime_dir);
+        assert_eq!(test_extractor_calls().len(), 1);
+        // 生产路径只运行 java，不需要额外 process 权限或网络权限。
+        assert_eq!(EXTRACTOR_FAILURE.with(|f| f.get()), None);
+    }
+
     fn api_ok(value: &str, kind: &str) -> openidea_plugin::HttpResponse {
         openidea_plugin::HttpResponse {
             status: 200,
@@ -716,12 +957,14 @@ mod tests {
         host.on_process("java", |_, _| {
             Ok(ProcessOutput { status: Some(0), stdout: "[INFO] attached 7\n".into(), stderr: String::new() })
         });
-        let attached = attach("/tmp/arthas-boot.jar", "7", 3658, 8563).unwrap();
+        let attached = attach("/tmp/arthas-boot.jar", "/tmp/arthas-home-4.3.6", "7", 3658, 8563).unwrap();
         assert!(!attached.already);
-        host.on_process("java", |_, _| {
+        host.on_process("java", |args, _| {
+            assert!(args.windows(2).any(|w| w[0] == "--arthas-home" && w[1] == "/tmp/arthas-home-4.3.6"));
+            assert!(args.windows(2).any(|w| w[0] == "--target-ip" && w[1] == "127.0.0.1"));
             Ok(ProcessOutput { status: Some(0), stdout: "The target process already listen port 3658, skip attach.\n".into(), stderr: String::new() })
         });
-        assert!(attach("/tmp/arthas-boot.jar", "7", 3658, 8563).unwrap().already);
+        assert!(attach("/tmp/arthas-boot.jar", "/tmp/arthas-home-4.3.6", "7", 3658, 8563).unwrap().already);
     }
 
 }

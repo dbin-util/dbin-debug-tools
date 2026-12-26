@@ -127,7 +127,7 @@ def is_stale(manifest: dict) -> bool:
     sources = (
         list((ROOT / "src").rglob("*.rs"))
         + [p for p in (ROOT / "webview").rglob("*") if p.is_file()]
-        + list((ROOT / "assets").glob("*.jar"))
+        + [p for p in (ROOT / "assets").rglob("*") if p.is_file()]
         + [ROOT / "Cargo.toml", ROOT / "plugin.toml"]
     )
     return any(p.exists() and p.stat().st_mtime > stamped for p in sources)

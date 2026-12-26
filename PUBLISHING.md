@@ -220,7 +220,18 @@ openidea-plugin keygen allen.key    # 打印 public key: <base64>
 
 ## 4. 已知的本次记录
 
-### 0.3.7（安全修复版，替代被要求修改的 0.3.6）
+### 0.3.8（安全修复版：固定内置完整 Arthas 4.3.6 运行时）
+
+| 项 | 值 |
+|---|---|
+| 源码提交 | `dbin-util/dbin-debug-tools` `main` → tag `v0.3.8` |
+| 签名包 | `dbin.debug-tools-0.3.8.oiplugin`（15.7 MiB，`openidea-plugin check` 通过） |
+| SHA-256 | `041fabd1abc87f9ff588cd104651db0c439f292730c1e60a817f3796aa61645d` |
+| Release 资产 | https://github.com/dbin-util/dbin-debug-tools/releases/download/v0.3.8/dbin.debug-tools-0.3.8.oiplugin |
+| 修复内容 | 针对 PR #1118 第二轮评审「Pin the Arthas runtime loaded during automatic binding」：内置官方 Maven Central `arthas-packaging-4.3.6-bin.zip` 的完整运行时（core/agent/spy/client 等，全部锁定 SHA-256）并嵌入签名组件；绑定时显式传 `--arthas-home <plugin_dir>/arthas-runtime-4.3.6` 与 `--target-ip 127.0.0.1`，跳过 `arthas-boot` 的远程版本查询与下载分支；core 分两片写入私有目录后用自带 `ExtractArthasCore`（源码在 `tools/`）校验固定 SHA-256 拼接。无外网访问、不读写 `~/.arthas`；109 个单测通过。 |
+| 注册表 PR | https://github.com/l0ng-ai/openidea-plugins/pull/1118 （分支 `add-dbin-debug-tools` 位于 `dbin-util/openidea-plugins`） |
+
+### 0.3.7（安全修复版，替代被要求修改的 0.3.6；后被第二轮评审要求固定运行时）
 
 | 项 | 值 |
 |---|---|
@@ -231,10 +242,11 @@ openidea-plugin keygen allen.key    # 打印 public key: <base64>
 | 修复内容 | 移除 `arthasJar` 设置，启动器固定为内置 Arthas 4.3.6（不再允许工程配置指定可执行 JAR） |
 | 注册表 PR | https://github.com/l0ng-ai/openidea-plugins/pull/1118 （分支 `add-dbin-debug-tools` 位于 `dbin-util/openidea-plugins`） |
 
-### 0.3.6（已废弃：被安全审查要求修改）
+### 0.3.6 / 0.3.7（已废弃：被安全审查要求修改）
 
-- 被拒原因：`arthasJar` 设置按工程解析，不可信工程可替换插件执行的 JAR。
-- 0.3.6 的 Release 与源码保留在历史上，但注册表条目已改为只列 0.3.7。
+- 0.3.6 被拒原因：`arthasJar` 设置按工程解析，不可信工程可替换插件执行的 JAR。
+- 0.3.7 被拒原因：挂载时未固定 Arthas 运行时，`arthas-boot` 在本地无缓存时会联网查询并下载运行时。
+- 旧版本的 Release 与源码保留在历史上，注册表条目只列最新的 0.3.8。
 
 ## 5. 排错
 

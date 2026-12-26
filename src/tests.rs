@@ -102,7 +102,14 @@ fn line_of(src: &str, needle: &str) -> u32 {
 }
 
 fn base_host() -> MockHost {
-    let host = MockHost::install().with_capabilities(&CAPS);
+    arthas::test_clear_extractor_calls();
+    // mock 的 fs 目录由已声明的 fs.read/fs.write 授权或已有子文件推断：测试里预声明运行时目录授权，
+    // 让模拟提取器写入模拟产物；真实宿主中目录由 Java 校验器在磁盘上创建。
+    let pre = MockHost::install();
+    let runtime_fs_read = format!("fs.read:{}/{}", openidea_plugin::host::fs::plugin_dir().unwrap(), arthas::runtime_dir_name());
+    let mut caps: Vec<&str> = CAPS.to_vec();
+    caps.push(runtime_fs_read.as_str());
+    let host = pre.with_capabilities(&caps);
     host.set_project_root(Some("/project"));
     host.add_file("pom.xml", POM);
     host.add_file("src/main/resources/application.yml", YML);
@@ -166,6 +173,10 @@ fn host_with_jps(jps: &'static str) -> MockHost {
         Ok(ProcessOutput { status: Some(0), stdout: jps.to_owned(), stderr: String::new() })
     });
     host
+}
+
+fn is_attach_java_run(r: &openidea_plugin::mock::ProcessRun) -> bool {
+    r.program == "java" && r.args.first().map(String::as_str) == Some("-jar")
 }
 
 fn attach_succeeds(host: &MockHost, already: bool) {
@@ -373,7 +384,7 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["type"], "targets");
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["bound"]["app"], "com.dbin.demoboot3.Demoboot3Application");
     assert_eq!(reply["bound"]["httpPort"], 8563);
     assert_eq!(reply["bound"]["attachedByUs"], true);
@@ -393,7 +404,7 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     let runs = host.process_runs();
     assert_eq!(runs[0].program, "jps");
     assert_eq!(runs[0].args, ["-lvm"]);
-    let java = runs.iter().find(|r| r.program == "java").unwrap();
+    let java = runs.iter().find(|r| is_attach_java_run(r)).unwrap();
     // 内置 Arthas 启动器会写入插件数据目录，
 // 并以绝对路径传给 java。
     assert_eq!(java.args[0], "-jar");
@@ -402,7 +413,28 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
         "unexpected jar path {}",
         java.args[1]
     );
-    assert_eq!(java.args[2..], ["14294", "--telnet-port", "3658", "--http-port", "8563", "--attach-only"]);
+    // 挂载必须显式指定内置运行时目录与回环监听地址，防止 arthas-boot 联网下载远程版本。
+    assert_eq!(java.args[2], "14294");
+    assert_eq!(java.args[3], "--arthas-home");
+    let runtime_home = &java.args[4];
+    assert!(runtime_home.ends_with(&format!("/{}", arthas::runtime_dir_name())), "{runtime_home}");
+    assert!(runtime_home.contains("arthas-runtime-4.3.6"), "{runtime_home}");
+    assert_eq!(
+        java.args[5..],
+        ["--target-ip", "127.0.0.1", "--telnet-port", "3658", "--http-port", "8563", "--attach-only"]
+    );
+    assert!(!java.args.iter().any(|a| a == "--use-version" || a == "--repo-mirror" || a.contains("aliyun")));
+    // 运行时提取工具调用在插件私有目录执行，参数全部来自固定常量与私有目录。
+    let extract_calls = arthas::test_extractor_calls();
+    assert!(!extract_calls.is_empty());
+    for ec in &extract_calls {
+        assert_eq!(ec[0], "-cp");
+        assert_eq!(ec[2], "ExtractArthasCore");
+        assert_eq!(ec[6], arthas::BUNDLED_CORE_SHA256);
+        for p in [&ec[1], &ec[3], &ec[4], &ec[5]] {
+            assert!(!p.starts_with("/project"), "extractor path must not be project-scoped: {p}");
+        }
+    }
     // 探测会检查配置的端口（version），并询问该端口属于哪个 JVM，
 // 然后才把它当作已有会话。
     let commands = api_commands(&host);
@@ -417,7 +449,7 @@ fn jvm_argument_port_overrides_the_project_config() {
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     let catalog = send(&mut plugin, &host, json!({"type": "refresh"}));
     assert_eq!(catalog["settings"]["appPort"], 18081);
     assert_eq!(catalog["settings"]["contextPath"], "/v2");
@@ -433,7 +465,7 @@ fn refreshing_does_not_rebind_and_unbinding_stops_only_our_agent() {
     let mut plugin = DbinDebugTools::default();
     assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
     assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
-    assert_eq!(host.process_runs().iter().filter(|r| r.program == "java").count(), 1, "no second attach");
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1, "no second attach");
     assert!(api_commands(&host).iter().all(|c| c != "stop"));
 
     let reply = send(&mut plugin, &host, json!({"type": "unbind"}));
@@ -444,7 +476,7 @@ fn refreshing_does_not_rebind_and_unbinding_stops_only_our_agent() {
     // 用户刚解绑后，同一个 PID 不会立刻再次自动绑定。
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["bound"], Value::Null);
-    assert_eq!(host.process_runs().iter().filter(|r| r.program == "java").count(), 1);
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
 }
 
 #[test]
@@ -454,7 +486,7 @@ fn unbinding_leaves_a_users_own_arthas_session_running() {
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["bound"]["attachedByUs"], false);
     let reply = send(&mut plugin, &host, json!({"type": "unbind"}));
     assert_eq!(reply["bound"], Value::Null);
@@ -664,7 +696,7 @@ fn manual_bind_accepts_a_pid_that_jps_does_not_list() {
     assert_eq!(reply["bound"]["attachedByUs"], true);
     assert_eq!(reply["settings"]["appPort"], 8080);
     assert!(reply["message"].as_str().unwrap().contains("30001"));
-    let java = host.process_runs().into_iter().find(|r| r.program == "java").unwrap();
+    let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).unwrap();
     assert_eq!(java.args[2], "30001");
     // 列表仍显示扫描到的进程，但没有标记为已绑定。
     let list = reply["list"].as_array().unwrap();
@@ -673,14 +705,16 @@ fn manual_bind_accepts_a_pid_that_jps_does_not_list() {
 
 #[test]
 fn manual_bind_works_even_when_jps_is_denied() {
-    let host = MockHost::install().with_capabilities(&["editor.read", "process:java", "net:127.0.0.1"]);
+    let pre = MockHost::install();
+    let runtime_fs_read = format!("fs.read:{}/{}", openidea_plugin::host::fs::plugin_dir().unwrap(), arthas::runtime_dir_name());
+    let host = pre.with_capabilities(&["editor.read", "process:java", "net:127.0.0.1", runtime_fs_read.as_str()]);
     host.set_project_root(Some("/project"));
     attach_succeeds(&host, false);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "com.demo.App", "manual": true}));
     assert_eq!(reply["ok"], true);
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["bound"]["app"], "com.demo.App");
     assert_eq!(reply["bound"]["manual"], true);
     assert_eq!(reply["list"], json!([]));
@@ -736,9 +770,9 @@ fn arthas_jar_setting_is_ignored_and_bundled_launcher_is_always_used() {
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert!(reply["settings"].get("arthasJar").is_none());
-    let java = host.process_runs().into_iter().find(|r| r.program == "java").unwrap();
+    let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).unwrap();
     assert!(
         java.args[1].ends_with(&format!("/{}", arthas::bundled_jar_name())),
         "unexpected launcher: {}",
@@ -968,7 +1002,7 @@ fn binding_a_process_with_our_arthas_port_takes_the_session_over() {
     assert!(reply["message"].as_str().unwrap().contains("抢占"), "{}", reply["message"]);
     let commands = api_commands(&host);
     assert!(commands.iter().any(|c| c == "stop"), "old session must be stopped");
-    let java = host.process_runs().into_iter().find(|r| r.program == "java").expect("fresh attach");
+    let java = host.process_runs().into_iter().find(|r| is_attach_java_run(r)).expect("fresh attach");
     assert_eq!(java.args[2], "14294");
 }
 
@@ -1087,7 +1121,7 @@ fn preview_uses_the_runtime_detected_application_port() {
     });
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["settings"]["appPort"], 19090, "detected at bind time: {reply}");
     assert_eq!(reply["settings"]["invokeTimeoutSec"], 300);
 
@@ -1303,8 +1337,8 @@ fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
 
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
-    assert_eq!(reply["bound"]["pid"], "14294");
-    assert_eq!(host.process_runs().iter().filter(|r| r.program == "java").count(), 1);
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
     // 绑定不得弹出 IDE 通知；由页面显示提示。
     assert!(host.notifications().is_empty(), "no popup after binding");
 
@@ -1312,9 +1346,9 @@ fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
     *owner.lock().unwrap() = Some("14294@host".to_owned());
     let reply = send(&mut plugin, &host, json!({"type": "rebind"}));
     assert_eq!(reply["type"], "targets");
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert!(reply.get("notice").is_none(), "{reply}");
-    assert_eq!(host.process_runs().iter().filter(|r| r.program == "java").count(), 1);
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
 
     // Arthas 会话消失（被解绑 / 在别处停止）：重新绑定。
     running.store(false, Ordering::SeqCst);
@@ -1323,7 +1357,7 @@ fn rebinding_checks_the_session_and_binds_again_when_it_was_lost() {
     assert_eq!(reply["bound"]["pid"], "14294", "{reply}");
     assert_eq!(reply["notice"]["ok"], true, "{reply}");
     assert!(reply["notice"]["text"].as_str().unwrap().contains("重新绑定"), "{reply}");
-    assert_eq!(host.process_runs().iter().filter(|r| r.program == "java").count(), 2);
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 2);
     assert!(host.notifications().is_empty(), "rebinding is reported on the page, not as a popup");
 
     // 我们的端口被其他 JVM 的 Arthas 抢占：报告冲突。
@@ -1410,7 +1444,7 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
     host.set_project_root(Some("/projectA"));
     let reply = send(&mut plugin, &host, json!({"type": "bind", "pid": "14294", "app": "demoA"}));
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["bound"]["pid"], "14294");
+    assert_eq!(reply["bound"]["pid"], "14294", "reply={reply}");
     assert_eq!(reply["bound"]["httpPort"], 8563);
 
     // 窗口 B（工程 /projectB）绑定另一个 PID；由于窗口 A 的 agent 占用 8563，
@@ -1420,7 +1454,7 @@ fn bindings_are_isolated_per_window_project_and_get_separate_ports() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["bound"]["pid"], "20156");
     assert_eq!(reply["bound"]["httpPort"], 8564);
-    let last_java = host.process_runs().into_iter().rev().find(|r| r.program == "java").expect("attach run");
+    let last_java = host.process_runs().into_iter().rev().find(|r| is_attach_java_run(r)).expect("attach run");
     let args = last_java.args.join(" ");
     assert!(args.contains("--http-port 8564"), "{args}");
     assert!(args.contains("--telnet-port 3659"), "{args}");
