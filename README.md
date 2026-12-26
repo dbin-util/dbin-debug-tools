@@ -112,11 +112,12 @@ Arthas 调用的参数映射：
 
 ## 设置
 
-`Settings › Plugins › dbin-debug-tools`（`settings.schema.json`，配置项标题、分组与说明均为中文）：
+`Settings › Plugins › dbin-debug-tools`（`settings.schema.json`，配置项标题、分组与说明均为中文）。
+
+> 安全说明：启动器固定使用插件内置的 Arthas 4.3.6 启动器（`assets/arthas-boot.jar`，由 wasm 释放到插件私有数据目录），**不提供"自定义 JAR 路径"设置**。插件设置按当前工程解析，若允许工程配置指定可执行 JAR，打开不可信工程时就可能以 IDE 用户权限执行任意 JAR。
 
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
-| `arthasJar` | `""` | 可选：自定义 `arthas-boot.jar` 的绝对路径；留空使用内置 Arthas 4.3.6 |
 | `autoBind` | `true` | 打开面板/刷新时是否自动绑定当前工程的 JVM（失败后可手动绑定） |
 | `httpPort` | `8563` | Arthas HTTP API 端口（传给 `--http-port`，OGNL 调用发往 `http://127.0.0.1:<port>/api`） |
 | `telnetPort` | `3658` | Arthas telnet 端口（传给 `--telnet-port`） |
@@ -199,7 +200,7 @@ openidea-plugin index market/ --publisher dbin --name "dbin" --key dbin.key  # �
 - 本机没有 `openidea-plugin` 可执行文件时，可直接按上述结构用 zip 打未签名包；仓库根目录的 `dbin.debug-tools-0.3.6.oiplugin` 就是这样生成的（已列入 `.gitignore`，不进版本库）。
 - 安装：IDE 中 **Settings › Plugins › Install Plugin from Package File…** 选择 `.oiplugin`，确认列出的权限即可；或者用 **Install from Disk…** 选择项目文件夹。
 
-测试覆盖：Java 解析（注释/文本块/泛型/注解）、映射与路径拼接、参数分类与模板、HTTP 构造（路径变量、必填校验、query/body/header、编码）、OGNL 字面量与命令构造、映射方法在 Arthas Tab 的调用构造、Spring 回退命令（缺类 / 空实例 → 按 bean 名、按类型、`createBean` 新建实例、无 Spring 时用线程上下文类加载器新建实例；方法自身异常不重试；全部失败给出提示）、接口方法（无 `public` 修饰）列出、Set/char/UUID/时间/枚举/POJO 数组等参数字面量、框架注入参数提示、项目识别（按 active profile 读取 `application-{profile}.yml`、Boot 1.x `server.context-path`、`pom.xml` 的 `start-class`、`*Server` 主类）、运行期 context-path 探测与优先级、返回值 JSON 包装表达式（Jackson 探测成功/失败、主路径与回退路径的 `json_command`）、对象返回值 JSON 解析与字符串 JSON 格式化、运行时端口探测（`local.server.port` / `server.port` / 刷新后重试 / 端口优先级）、超时设置与 `execTimeout` 透传、超时映射为断点提示、项目信号识别、`jps` 打分与自动绑定唯一性、手动 PID 绑定（含 jps 缺失 / PID 不在列表）、自动绑定失败重试、已有 Arthas 会话的抢占与其它 PID 占用端口的拒绝、内置 Arthas 启动器释放、自定义 jar 覆盖、attach 成功/跳过/失败、Arthas API 错误透传、解绑只停自己的 agent、端口优先级、`tab`/`methodId` 回显等。
+测试覆盖：Java 解析（注释/文本块/泛型/注解）、映射与路径拼接、参数分类与模板、HTTP 构造（路径变量、必填校验、query/body/header、编码）、OGNL 字面量与命令构造、映射方法在 Arthas Tab 的调用构造、Spring 回退命令（缺类 / 空实例 → 按 bean 名、按类型、`createBean` 新建实例、无 Spring 时用线程上下文类加载器新建实例；方法自身异常不重试；全部失败给出提示）、接口方法（无 `public` 修饰）列出、Set/char/UUID/时间/枚举/POJO 数组等参数字面量、框架注入参数提示、项目识别（按 active profile 读取 `application-{profile}.yml`、Boot 1.x `server.context-path`、`pom.xml` 的 `start-class`、`*Server` 主类）、运行期 context-path 探测与优先级、返回值 JSON 包装表达式（Jackson 探测成功/失败、主路径与回退路径的 `json_command`）、对象返回值 JSON 解析与字符串 JSON 格式化、运行时端口探测（`local.server.port` / `server.port` / 刷新后重试 / 端口优先级）、超时设置与 `execTimeout` 透传、超时映射为断点提示、项目信号识别、`jps` 打分与自动绑定唯一性、手动 PID 绑定（含 jps 缺失 / PID 不在列表）、自动绑定失败重试、已有 Arthas 会话的抢占与其它 PID 占用端口的拒绝、内置 Arthas 启动器释放、忽略工程配置里的自定义 JAR 路径、attach 成功/跳过/失败、Arthas API 错误透传、解绑只停自己的 agent、端口优先级、`tab`/`methodId` 回显等。
 
 ## 目录
 

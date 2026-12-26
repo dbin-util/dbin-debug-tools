@@ -196,8 +196,8 @@ impl DbinDebugTools {
                 arthas::stop(old.http_port);
             }
         }
-        // 设置为空表示使用内置 arthas-boot.jar；非空则覆盖。
-        let jar = if s.jar.is_empty() { arthas::ensure_bundled_jar()? } else { s.jar.clone() };
+        // 始终使用插件内置的 arthas-boot.jar，不接受工程配置指定可执行 JAR。
+        let jar = arthas::ensure_bundled_jar()?;
 
         let key = window_key(ctx);
         let (telnet_port, http_port) = self.pick_ports(&key, pid, &s)?;

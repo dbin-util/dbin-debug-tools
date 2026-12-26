@@ -728,16 +728,23 @@ fn preview_and_result_echo_the_tab_and_method_id() {
 }
 
 #[test]
-fn custom_arthas_jar_setting_overrides_the_bundled_jar() {
+fn arthas_jar_setting_is_ignored_and_bundled_launcher_is_always_used() {
     let host = host_with_jps(JPS);
+    // 工程配置里即使写了自定义 JAR，也不能影响实际执行的启动器。
     host.set_setting("arthasJar", "\"/opt/arthas/arthas-boot.jar\"");
     attach_succeeds(&host, false);
     network(&host, |_| None);
     let mut plugin = DbinDebugTools::default();
     let reply = send(&mut plugin, &host, json!({"type": "targets"}));
     assert_eq!(reply["bound"]["pid"], "14294");
+    assert!(reply["settings"].get("arthasJar").is_none());
     let java = host.process_runs().into_iter().find(|r| r.program == "java").unwrap();
-    assert_eq!(java.args[1], "/opt/arthas/arthas-boot.jar");
+    assert!(
+        java.args[1].ends_with(&format!("/{}", arthas::bundled_jar_name())),
+        "unexpected launcher: {}",
+        java.args[1]
+    );
+    assert_ne!(java.args[1], "/opt/arthas/arthas-boot.jar");
 }
 
 

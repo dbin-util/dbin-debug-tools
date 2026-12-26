@@ -1,12 +1,5 @@
 {
   "properties": {
-    "arthasJar": {
-      "type": "string",
-      "title": "自定义 arthas-boot.jar（可选）",
-      "group": "连接",
-      "description": "可选：自定义 arthas-boot.jar 的绝对路径。留空即使用插件内置的 Arthas 4.3.6（首次绑定时自动释放到插件私有数据目录，并以 java -jar <jar> <pid> --attach-only 挂载）。",
-      "default": ""
-    },
     "autoBind": {
       "type": "boolean",
       "title": "自动绑定当前工程的 JVM",

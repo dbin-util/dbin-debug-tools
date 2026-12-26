@@ -11,7 +11,6 @@ use crate::analysis::project::{self, ProjectInfo};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
-    pub(crate) jar: String,
     pub(crate) auto_bind: bool,
     pub(crate) http_port: u16,
     pub(crate) telnet_port: u16,
@@ -29,11 +28,10 @@ fn port_setting(key: &str, fallback: u16) -> u16 {
 }
 
 pub(crate) fn settings() -> Settings {
-    // 留空表示使用内置的 arthas-boot.jar（见 `arthas::ensure_bundled_jar`）；
-// 非空值会用用户指定的路径覆盖。
-    let jar = host::setting_string("arthasJar").map(|s| s.trim().to_owned()).unwrap_or_default();
+    // 启动器固定使用插件内置的 arthas-boot.jar（见 `arthas::ensure_bundled_jar`）。
+    // 不读取任何“自定义 JAR 路径”设置：插件设置按当前工程解析，工程内的配置
+    // 不能决定要执行的 JAR，否则打开一个不受信任的工程就可能被替换执行任意 JAR。
     Settings {
-        jar,
         auto_bind: host::setting_bool("autoBind").unwrap_or(true),
         http_port: port_setting("httpPort", 8563),
         telnet_port: port_setting("telnetPort", 3658),
@@ -122,7 +120,6 @@ pub(crate) fn settings_json(s: &Settings, app_port: u16, context_path: &str) -> 
         "httpPort": s.http_port,
         "appPort": app_port,
         "contextPath": context_path,
-        "arthasJar": s.jar,
         "invokeTimeoutSec": s.invoke_timeout_ms / 1000,
         "bundledArthas": format!("Arthas {}", arthas::BUNDLED_BOOT_VERSION),
     })
