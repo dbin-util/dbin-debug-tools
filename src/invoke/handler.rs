@@ -17,6 +17,19 @@ const MAX_TEXT: usize = 4 << 20;
 /// 发送给页面的最长响应体长度（字符）。
 const MAX_BODY: usize = 200_000;
 
+/// 自定义请求头与目标不匹配时的统一提示。
+const STALE_HEADERS_ERROR: &str =
+    "目标已变化（应用端口或绑定进程改变），原自定义请求头已失效并已从输入框清空；请确认新目标后重新添加请求头再发送";
+/// 目标指纹版本与格式：页面按同一规则计算并随 preview / invoke 回传。
+fn target_key(port: u16, context_path: &str, bound_id: Option<&str>) -> String {
+    format!("v1|port={port}|ctx={context_path}|bind={}", bound_id.unwrap_or("none"))
+}
+
+enum HeadersError {
+    Invalid(String),
+    Stale,
+}
+
 pub(crate) struct EditorContext {
     pub(crate) path: String,
     pub(crate) file: java::JavaFile,
@@ -190,32 +203,65 @@ impl DbinDebugTools {
         Ok((ep, params, port, self.context_path(ctx, &info)))
     }
 
+    /// 当前实际 HTTP 目标指纹：解析后的应用端口 + context-path + 绑定身份。
+    fn current_target_key(&self, ctx: &Invocation, port: u16, context_path: &str) -> String {
+        let bound = self.window(ctx).and_then(|w| w.bound.as_ref());
+        target_key(port, context_path, bound.map(|b| b.id.as_str()))
+    }
+
+    /// 解析并校验自定义请求头：只要提供了非空名称的请求头，就必须同时带上
+    /// 与当前目标一致的 `headersTarget` 指纹；端口、context-path 或绑定身份变化后，
+    /// 旧请求头会被拒绝（绝不发往新目标）。空白行保持原样交给 `build_http` 忽略。
+    fn headers_for_target(
+        &self,
+        ctx: &Invocation,
+        msg: &Value,
+        port: u16,
+        context_path: &str,
+    ) -> Result<Vec<(String, String)>, HeadersError> {
+        let headers = extra_headers(msg).map_err(HeadersError::Invalid)?;
+        if headers.iter().any(|(key, _)| !key.trim().is_empty()) {
+            let expected = self.current_target_key(ctx, port, context_path);
+            let supplied = msg.get("headersTarget").and_then(Value::as_str);
+            if supplied != Some(expected.as_str()) {
+                return Err(HeadersError::Stale);
+            }
+        }
+        Ok(headers)
+    }
+
     pub(crate) fn preview(&mut self, ctx: &Invocation, msg: &Value) -> Value {
-        match self.preview_built(ctx, msg) {
+        let mut out = match self.preview_built(ctx, msg) {
             Ok((built, port, context_path)) => {
                 let mut out = built.to_json();
-                out["type"] = json!("preview");
-                out["methodId"] = msg.get("method").cloned().unwrap_or(Value::Null);
-                out["tab"] = msg.get("tab").cloned().unwrap_or(Value::Null);
+                out["ok"] = json!(true);
                 out["port"] = json!(port);
                 out["contextPath"] = json!(context_path);
                 out
             }
-            Err(error) => json!({
-                "type": "preview",
+            Err(HeadersError::Stale) => json!({
                 "ok": false,
-                "error": error,
-                "methodId": msg.get("method").cloned().unwrap_or(Value::Null),
-                "tab": msg.get("tab").cloned().unwrap_or(Value::Null),
+                "error": STALE_HEADERS_ERROR,
+                "code": "headers_stale",
+                "headersCleared": true,
             }),
+            Err(HeadersError::Invalid(error)) => json!({ "ok": false, "error": error }),
+        };
+        out["type"] = json!("preview");
+        out["methodId"] = msg.get("method").cloned().unwrap_or(Value::Null);
+        out["tab"] = msg.get("tab").cloned().unwrap_or(Value::Null);
+        if let Some(seq) = msg.get("seq") {
+            out["seq"] = seq.clone();
         }
+        out
     }
 
-    fn preview_built(&mut self, ctx: &Invocation, msg: &Value) -> Result<(invoke::Built, u16, String), String> {
+    fn preview_built(&mut self, ctx: &Invocation, msg: &Value) -> Result<(invoke::Built, u16, String), HeadersError> {
         let tab = msg.get("tab").and_then(Value::as_str);
-        let extra = extra_headers(msg)?;
-        let (ep, params, port, context_path) = self.resolve_call(ctx, msg)?;
-        let built = invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &extra)?;
+        let (ep, params, port, context_path) = self.resolve_call(ctx, msg).map_err(HeadersError::Invalid)?;
+        let extra = self.headers_for_target(ctx, msg, port, &context_path)?;
+        let built = invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &extra)
+            .map_err(HeadersError::Invalid)?;
         Ok((built, port, context_path))
     }
 
@@ -235,8 +281,28 @@ impl DbinDebugTools {
             Ok(v) => v,
             Err(error) => return json!({ "type": "result", "ok": false, "error": error }),
         };
-        let extra = extra_headers(msg);
-        let built = match extra.and_then(|headers| invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &headers)) {
+        let extra = match self.headers_for_target(ctx, msg, port, &context_path) {
+            Ok(headers) => headers,
+            Err(HeadersError::Stale) => {
+                return json!({
+                    "type": "result",
+                    "ok": false,
+                    "mode": "http",
+                    "error": STALE_HEADERS_ERROR,
+                    "code": "headers_stale",
+                    "headersCleared": true,
+                });
+            }
+            Err(HeadersError::Invalid(error)) => {
+                let mode = match tab {
+                    Some("http") => "http",
+                    Some("jvm") => "jvm",
+                    _ => if ep.is_http() { "http" } else { "jvm" },
+                };
+                return json!({ "type": "result", "ok": false, "mode": mode, "error": error });
+            }
+        };
+        let built = match invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &extra) {
             Ok(b) => b,
             Err(error) => {
                 let mode = match tab {

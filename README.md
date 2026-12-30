@@ -3,7 +3,7 @@
 在编辑器里直接调用你正在读的方法——插件把**随签名包内置的自研轻量 Agent（`dbin-agent`）**挂载到当前工程的 JVM，然后在侧边面板里填一段 JSON 参数，点「调用」。编辑器行号列（IDEA 折叠箭头旁）的每个方法声明行都有可点击的调用按钮（`gutter-actions` 的 `run` 图标），点击后打开面板、选中该方法并填入参数模板；也可通过方法行右键 **Invoke This Method…** 定位并调用。
 
 - **进程内调用** Tab（`tab = "jvm"`，默认）：列出类里所有可调用的 public 方法——包括 Controller 里的 Spring 映射方法——通过内置 Agent 在目标 JVM 进程内直接调用（结构化 JSON 参数，不拼接 OGNL 或其它脚本），把返回值带回面板；可按次勾选「Trace 本次调用」，采集最终目标方法内同步调用点的耗时树。
-- **HTTP 调用** Tab（`tab = "http"`，可选，仅 Spring MVC 映射）：按声明的映射向 `127.0.0.1` 上的目标应用发出真实的 HTTP 请求；GET 路径模板里的 `{id}` 会自动从 JSON 中识别成路径参数。
+- **HTTP 调用** Tab（`tab = "http"`，可选，仅 Spring MVC 映射）：按声明的映射向 `127.0.0.1` 上的目标应用发出真实的 HTTP 请求；GET 路径模板里的 `{id}` 会自动从 JSON 中识别成路径参数。可添加自定义请求头（如同名覆盖 `@RequestHeader` 或 `Content-Type`）；请求头与实际目标（端口 + context-path + 绑定身份）绑定，目标变化时自动清空旧头并使旧预览失效。
 
 两个 Tab 各自维护选中的方法、参数 JSON、预览和响应，切换时不会互相覆盖。自动匹配不到、或者同时匹配到多个进程时，可以在「目标进程」卡片里点击进程，或直接**手动输入 PID 绑定**。「调用」按钮固定在面板最下方。
 
@@ -82,6 +82,7 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
    - **令牌不进命令行参数**：启动命令行参数只有 4 个（`-jar <jar> <pid> <port>`）。令牌通过 `run_process` 的 **stdin** 传给 `java -jar`，再由启动器通过 JVM Attach API 的 `loadAgent(jarPath, "<port> <token>")` 进程内参数传给目标 JVM——不出现在 `java` 或目标 JVM 的 OS 进程命令行中（`ps`、`jps -lvm` 均看不到），启动器和 Agent 的 stdout/stderr/异常消息也从不打印令牌。
    - **所有请求强制鉴权（含 `version` 与 `stop`）**：不接受明文 `Authorization: Bearer` 头，所有业务请求都必须是带 HMAC-SHA256 的加密信封（见下节）。Agent 内存中只保留令牌的 SHA-256，用 `MessageDigest.isEqual` 做恒定时间比较；未封装或 MAC 错误的请求一律返回 **HTTP 401**，响应体仅含 `{"state":"FAILED","code":"unauthorized","agent":"dbin-agent"}`，不泄露任何 JVM 或业务信息。
    - **令牌不离开插件内存**：令牌只保存在 Rust 插件内存的窗口状态里，**不会下发给 iframe 面板页面**（`bound_json` 不含 `token`），也不会写入工程目录。
+   - **自定义请求头绑定实际目标**：页面的「请求头」只对填写时的目标有效（`headersTarget = v1|port=<端口>|ctx=<context-path>|bind=<绑定身份>`，其中 `bound.id` 是由 PID、Agent 端口与会话令牌派生的不可逆短指纹）；应用端口、context-path 或绑定身份（解绑/失效/重新挂载）变化时，前端立即清空旧请求头、作废旧预览并提示重新添加，插件端也拒绝 `headersTarget` 与当前目标不一致的 `preview` / `invoke`（返回 `code: "headers_stale"`，`invoke` 在 `host::fetch` 之前终止）。因此原应用 A 退出、刷新后端口回退到 8080 时，A 的 `Authorization` 令牌不会被发给占用 8080 的其它本地服务。
    - **不抢占无令牌的会话**：其它窗口或外部启动的 Agent 会话（本插件没有它们的令牌）会被识别并跳过（顺延到下一个空闲端口），插件绝不会尝试停止它们或向它们发送业务请求。解绑只对本插件挂载且持有有效令牌的会话发送 `stop`，`stop` 只关闭 Agent 的 HTTP 服务并释放端口，**不会结束目标 JVM**。
 
 4. **发送敏感数据前先验证对端身份，且业务数据与令牌全程密文传输（对应「Authenticate the agent before sending JVM invocation data」）**
@@ -114,6 +115,7 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
 | 路径参数 | 路径模板 `{userId}` / `{regexp1:[a-z-]+}`，以及 `@PathVariable` | 按名字取值、RFC 3986 编码填入路径；缺失或非标量报错 |
 | 查询参数 | `@RequestParam` 或未注解的简单类型参数 | 标量直接编码；`required=false` 可省略，`defaultValue` 在缺失时生效 |
 | 请求头 | `@RequestHeader` | 作为 HTTP 头发出 |
+| 自定义请求头 | 面板「请求头」里的 `名称 / 值` 行 | 同名（忽略大小写）覆盖声明值；仅对填写时的目标（端口 + context-path + 绑定身份）有效，目标变化即清空并拒绝复用 |
 | 请求体 | `@RequestBody` | 扣除路径变量和 header 后剩余字段组成 JSON body（无 `@RequestBody` 时剩余字段进 query） |
 
 ### 面板折叠与重绑校验
@@ -227,7 +229,7 @@ scripts/pack.py              生成未签名 .oiplugin（只含清单引用文�
 rustup target add wasm32-wasip2
 python3 scripts/build_agent.py --check
 python3 scripts/test_trace_e2e.py             # attach 真实 JVM，验证 Trace 调用点与调用后字节码恢复
-cargo test                                   # 99 个 Rust 单元测试（MockHost）
+cargo test                                   # 107 个 Rust 单元测试（MockHost）
 cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
 openidea-plugin check .

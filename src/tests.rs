@@ -1447,6 +1447,7 @@ fn the_rendered_page_inlines_its_stylesheet_and_script() {
     assert!(page.contains(".toast--ok"), "style.css content missing");
     assert!(page.contains("postMessage"), "app.js content missing");
     assert!(page.contains("Trace 本次调用") && page.contains("renderTraceNode"), "Trace UI missing");
+    assert!(page.contains("syncHttpTarget") && page.contains("headersTarget"), "HTTP header target binding UI missing");
     assert!(page.trim_end().ends_with("</html>"));
 }
 
@@ -1461,10 +1462,11 @@ fn http_tab_custom_headers_reach_the_request_and_preview() {
         {"key": "X-Trace", "value": "t-1"},
         {"key": "  ", "value": "unfilled row is skipped"}
     ]);
+    let target = "v1|port=8080|ctx=|bind=none";
     let preview = send(
         &mut plugin,
         &host,
-        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "headers": headers}),
+        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "headers": headers, "headersTarget": target}),
     );
     assert_eq!(preview["ok"], true, "{preview}");
     let hs = preview["headers"].as_array().unwrap();
@@ -1478,7 +1480,8 @@ fn http_tab_custom_headers_reach_the_request_and_preview() {
         &host,
         json!({
             "type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}",
-            "headers": [{"key": "Authorization", "value": "Bearer abc"}, {"key": "X-Trace", "value": "t-1"}]
+            "headers": [{"key": "Authorization", "value": "Bearer abc"}, {"key": "X-Trace", "value": "t-1"}],
+            "headersTarget": target
         }),
     );
     assert_eq!(result["ok"], true, "{result}");
@@ -1490,15 +1493,175 @@ fn http_tab_custom_headers_reach_the_request_and_preview() {
     assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer abc"), "{:?}", req.headers);
     assert!(req.headers.iter().any(|(k, v)| k == "X-Trace" && v == "t-1"), "{:?}", req.headers);
 
+    // 自定义请求头缺少与当前目标一致的 headersTarget 时一律拒绝，不发请求。
+    let untagged = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}",
+               "headers": [{"key": "Authorization", "value": "Bearer abc"}]}),
+    );
+    assert_eq!(untagged["ok"], false, "{untagged}");
+    assert_eq!(untagged["code"], "headers_stale", "{untagged}");
+
     // 非法请求头名在预览阶段就给出错误，不会发出请求。
     let bad = send(
         &mut plugin,
         &host,
         json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}",
-               "headers": [{"key": "Bad Name", "value": "x"}]}),
+               "headers": [{"key": "Bad Name", "value": "x"}], "headersTarget": target}),
     );
     assert_eq!(bad["ok"], false, "{bad}");
     assert!(bad["error"].as_str().unwrap().contains("名称不合法"), "{bad}");
+}
+
+#[test]
+fn stale_headers_are_rejected_and_service_b_never_receives_token_a() {
+    // 复现评审场景：appPort=0，项目不配置端口（application.yml 只有 8080），
+    // 绑定的 Spring 应用 A 运行期端口为 9090；A 退出后 8080 上只有无关服务 B。
+    // 刷新导致绑定失效、端口回退到 8080；旧页面的 Authorization 绝不能发给 B。
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive_flag = alive.clone();
+    host.on_fetch(move |req| {
+        if req.url == "http://127.0.0.1:8563/api" || req.url == "http://127.0.0.1:8564/api" {
+            if !alive_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Failed("connection refused".into()));
+            }
+            let port: u16 = if req.url.contains(":8564") { 8564 } else { 8563 };
+            let Some(expected) = attach_token_for(port) else {
+                return Err(Error::Failed("connection refused".into()));
+            };
+            let pid = AGENT_PIDS.with(|m| m.borrow().get(&port).cloned()).unwrap_or_else(|| "14294".to_owned());
+            return Ok(protocol_response(&expected, &pid, req, &|payload| {
+                if payload["action"] == "springProperty" && payload["key"] == "local.server.port" {
+                    Some(agent_ok(json!({ "value": "9090" })))
+                } else {
+                    None
+                }
+            }));
+        }
+        if req.url.starts_with("http://127.0.0.1:9090") {
+            return Ok(json_response(200, r#"{"service":"A"}"#));
+        }
+        if req.url.starts_with("http://127.0.0.1:8080") {
+            return Ok(json_response(404, r#"{"service":"B"}"#));
+        }
+        Err(Error::Failed(format!("unexpected url {}", req.url)))
+    });
+
+    let mut plugin = DbinDebugTools::default();
+    let targets = send(&mut plugin, &host, json!({"type": "targets"}));
+    assert_eq!(targets["bound"]["pid"], "14294", "{targets}");
+    assert_eq!(targets["settings"]["appPort"], 9090, "{targets}");
+    let bind_id = targets["bound"]["id"].as_str().expect("binding identity").to_owned();
+    assert_eq!(bind_id.len(), 16);
+    assert!(!targets.to_string().contains("token"), "no token in bound json");
+
+    let old_key = format!("v1|port=9090|ctx=|bind={bind_id}");
+    let auth = json!([{"key": "Authorization", "value": "Bearer dummy-A"}]);
+    let preview = send(
+        &mut plugin,
+        &host,
+        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "headers": auth, "headersTarget": old_key, "seq": 7}),
+    );
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["url"], "http://127.0.0.1:9090/user/1/roles/2");
+    assert_eq!(preview["seq"], 7);
+    let sent = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "headers": auth, "headersTarget": old_key}),
+    );
+    assert_eq!(sent["ok"], true, "{sent}");
+    let a_req = host.requests().into_iter().find(|r| r.url.starts_with("http://127.0.0.1:9090")).expect("request to A");
+    assert!(a_req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer dummy-A"), "{:?}", a_req.headers);
+
+    // A 退出：Agent 127.0.0.1:8563 拒绝连接；8080 上只有服务 B。
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = send(&mut plugin, &host, json!({"type": "refresh"}));
+    let targets = send(&mut plugin, &host, json!({"type": "targets"}));
+    assert_eq!(targets["bound"], Value::Null, "{targets}");
+    assert_eq!(targets["settings"]["appPort"], 8080, "{targets}");
+
+    // 旧请求头绑定的是 9090 + 旧绑定身份，刷新后不能随着新端口 8080 一起发出。
+    let stale = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080, "headers": auth, "headersTarget": old_key}),
+    );
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(stale["code"], "headers_stale", "{stale}");
+    assert_eq!(stale["headersCleared"], true, "{stale}");
+    let stale_preview = send(
+        &mut plugin,
+        &host,
+        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080, "headers": auth, "headersTarget": old_key}),
+    );
+    assert_eq!(stale_preview["ok"], false, "{stale_preview}");
+    assert_eq!(stale_preview["code"], "headers_stale", "{stale_preview}");
+    // 旧页面即使不带 headersTarget，同样被拒绝。
+    let untagged = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080, "headers": auth}),
+    );
+    assert_eq!(untagged["ok"], false, "{untagged}");
+    assert_eq!(untagged["code"], "headers_stale", "{untagged}");
+    assert!(
+        host.requests().iter().all(|r| !r.url.starts_with("http://127.0.0.1:8080")),
+        "service B must not receive any stale-header request: {:?}",
+        host.requests().iter().filter(|r| r.url.starts_with("http://127.0.0.1:8080")).collect::<Vec<_>>()
+    );
+
+    // 修复后的页面在目标变化时已清空旧请求头：只发无 Authorization 的请求，B 返回 404 也收不到 dummy-A。
+    let new_key = "v1|port=8080|ctx=|bind=none";
+    let clean = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080, "headers": [], "headersTarget": new_key}),
+    );
+    assert_eq!(clean["status"], 404, "{clean}");
+    let b_req = host.requests().into_iter().find(|r| r.url.starts_with("http://127.0.0.1:8080")).expect("request to B");
+    assert!(
+        b_req.headers.iter().all(|(k, v)| !k.eq_ignore_ascii_case("Authorization") && !v.contains("dummy-A")),
+        "service B received old token: {:?}",
+        b_req.headers
+    );
+    assert!(!b_req.url.contains("dummy-A") && !String::from_utf8_lossy(b_req.body.as_deref().unwrap_or_default()).contains("dummy-A"));
+}
+
+#[test]
+fn headers_are_rejected_when_only_the_binding_identity_changes() {
+    // 端口不变（9090），但解绑后重新挂载同一 PID 使绑定身份变化：旧请求头同样不能复用。
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |_| None);
+    let mut plugin = DbinDebugTools::default();
+    let first = send(&mut plugin, &host, json!({"type": "targets"}));
+    let id1 = first["bound"]["id"].as_str().expect("id").to_owned();
+    let old_key = format!("v1|port=8080|ctx=|bind={id1}");
+    assert_eq!(send(&mut plugin, &host, json!({"type": "unbind"}))["bound"], Value::Null);
+    let second = send(&mut plugin, &host, json!({"type": "auto_bind"}));
+    let id2 = second["bound"]["id"].as_str().expect("id").to_owned();
+    assert_ne!(id1, id2, "re-attach must generate a new binding identity");
+    let reply = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080,
+               "headers": [{"key": "Authorization", "value": "Bearer dummy-A"}], "headersTarget": old_key}),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], "headers_stale", "{reply}");
+    assert!(host.requests().iter().all(|r| !r.url.starts_with("http://127.0.0.1:8080")), "old headers must not be sent to the rebound target");
+    let new_key = format!("v1|port=8080|ctx=|bind={id2}");
+    let ok = send(
+        &mut plugin,
+        &host,
+        json!({"type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "port": 8080,
+               "headers": [{"key": "Authorization", "value": "Bearer dummy-A"}], "headersTarget": new_key}),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
 }
 
 #[test]

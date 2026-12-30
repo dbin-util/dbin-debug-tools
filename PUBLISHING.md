@@ -161,15 +161,16 @@ sha256 = "<签名包 SHA-256>"
 
 ## 4. 版本记录
 
-### 0.3.11（自研调用点 Trace + HTTP 自定义请求头 + 自动绑定按钮 + 跨版本挂载/模板修复）
+### 0.3.11（自研调用点 Trace + HTTP 自定义请求头 + 自动绑定按钮 + 跨版本挂载/模板修复 + 请求头绑定实际目标）
 
 | 项目 | 值 |
 | --- | --- |
 | 源码提交 | `dbin-util/dbin-debug-tools` tag `v0.3.11` |
 | 内置 Agent | `dbin-agent` 1.1.0，`assets/dbin-agent.jar` 311,945 字节，SHA-256 `1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963` |
-| `dist/plugin.wasm` | 965,783 字节（约 943.1 KiB），SHA-256 `5b4338a64fb81e1891ae8e9fdcc52b5d1901af6a04d5051a1c34255ac322bcf4` |
-| 签名包 | `dbin.debug-tools-0.3.11.oiplugin` **572,184 字节（558.8 KiB）**，SHA-256 `dcf190d29ce519256faf571f9a8557074b5623b8e728f11862e634cee8c3408c`，`package_digest` `2a09e15e444d16c4ef40a8fb82f550f33d040bd2d71ac1a72c0ff607ec82aa4f` |
-| 验证 | 105 个 Rust 测试通过；内置 Agent `scripts/build_agent.py --check` 通过；新签名包经 OpenSSL Ed25519 公钥验签通过（摘要与官方算法一致） |
+| `dist/plugin.wasm` | 973,965 字节（约 951.1 KiB），SHA-256 `f747e0262d484f32e89a2a4226ab7a120302fd3c8cc6e6836679c38f5faf910f` |
+| 签名包 | `dbin.debug-tools-0.3.11.oiplugin` **575,700 字节（562.2 KiB）**，SHA-256 `592fc4b28b4c706c7ef97a217316aca8e6d76252856af5ec992a72e74ac95847`，`package_digest` `d10937ea8208067751a1c299f4a506d43cf9d2dad7cd7063543b8b56b2181549` |
+| 验证 | 107 个 Rust 测试通过（含模拟服务 A/B：绑定失效端口回退 8080 后旧目标请求头被拒绝、B 收不到 dummy-A；以及仅绑定身份变化时拒绝旧头）；内置 Agent `scripts/build_agent.py --check` 通过；新签名包经 OpenSSL Ed25519 公钥验签通过（摘要与官方算法一致） |
+| 安全修复 | 自定义请求头与填写时的目标指纹（应用端口 + context-path + 绑定身份）绑定；目标变化时页面清空旧头并作废旧预览，插件拒绝 `headersTarget` 不符的 preview/invoke（`headers_stale`，fetch 前终止） |
 
 ### 0.3.10（对端身份验证 + 加密信封 + 绑定失效保护）
 

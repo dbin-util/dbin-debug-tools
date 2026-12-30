@@ -242,10 +242,16 @@ impl DbinDebugTools {
         let detected_port = agent::detect_app_port(http_port, Some(pid), &token);
         let detected_context = agent::detect_context_path(http_port, Some(pid), &token);
         let json_ready = agent::jackson_ready(http_port, Some(pid), &token);
+        // 绑定身份指纹：只暴露不可逆的短哈希，令牌本身仍只留在插件内存中。
+        let id = {
+            let digest = agent::crypto::to_hex(&agent::crypto::sha256(format!("dbin-binding\n{pid}\n{http_port}\n{token}").as_bytes()));
+            digest[..16].to_owned()
+        };
         let bound = Bound {
             pid: pid.to_owned(),
             app: app.to_owned(),
             http_port,
+            id,
             token,
             attached_by_us: true,
             manual,

@@ -42,7 +42,7 @@
   const TABS = ["jvm", "http"];
   const tabOfMode = (mode) => (mode === "http" ? "http" : "jvm");
 
-  const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false, traceEnabled: false, headers: [] });
+  const newTab = () => ({ selected: null, params: null, preview: null, previewReq: null, result: null, busy: false, previewOpen: false, traceEnabled: false, headers: [] });
 
   const state = {
     catalogOk: false,
@@ -58,7 +58,10 @@
     list: [],
     targetError: "",
     project: null,
-    settings: { autoBind: true },
+    settings: { autoBind: true, appPort: 0, contextPath: "" },
+    // 自定义请求头所绑定的目标指纹（端口 + context-path + 绑定身份）。
+    httpHeadersKey: null,
+    previewSeq: 0,
     portTouched: false,
     bindingPid: null,
     manualBusy: false,
@@ -383,6 +386,52 @@
       .filter((r) => r.key !== "");
   }
 
+  // 实际 HTTP 目标指纹，与插件侧 target_key 保持同一格式：
+  //   v1|port=<端口>|ctx=<context-path>|bind=<绑定身份|none>
+  // 端口取输入框（无效时回退到设置默认端口），绑定身份用 bound.id（不含令牌）。
+  function httpTargetKey() {
+    const entered = currentPort();
+    const port = entered !== null ? entered : (Number(state.settings.appPort) || 8080);
+    const ctx = state.settings.contextPath || "";
+    const bind = state.bound && state.bound.id ? String(state.bound.id) : "none";
+    return "v1|port=" + port + "|ctx=" + ctx + "|bind=" + bind;
+  }
+
+  // 端口、context-path 或绑定身份变化时：清空旧的自定义请求头并作废旧预览，
+  // 避免把原目标（例如 A 的 Authorization）发给另一个服务。返回是否清空了请求头。
+  function syncHttpTarget() {
+    const key = httpTargetKey();
+    if (state.httpHeadersKey === null) {
+      state.httpHeadersKey = key;
+      return false;
+    }
+    if (state.httpHeadersKey === key) return false;
+    state.httpHeadersKey = key;
+    const http = state.tabs.http;
+    const hadHeaders = http.headers.some((r) => String(r.key || "").trim() !== "" || String(r.value || "") !== "");
+    http.headers = [];
+    http.preview = null;
+    http.previewReq = null;
+    state.previewSeq += 1;
+    clearTimeout(previewTimer);
+    return hadHeaders;
+  }
+
+  function clearHttpHeadersForTargetChange() {
+    syncHttpTarget();
+    state.httpHeadersKey = httpTargetKey();
+    const http = state.tabs.http;
+    http.headers = [];
+    http.preview = null;
+    http.previewReq = null;
+    state.previewSeq += 1;
+    clearTimeout(previewTimer);
+  }
+
+  function notifyHeadersCleared() {
+    toast("目标已变化（应用端口或绑定进程改变），已清空旧的自定义请求头，旧预览已失效；请确认新目标后重新添加", false);
+  }
+
   function renderHeaders() {
     const box = $("headers-block");
     const list = $("headers-list");
@@ -433,6 +482,7 @@
   }
 
   function addHeader() {
+    state.httpHeadersKey = httpTargetKey();
     state.tabs.http.headers.push({ key: "", value: "" });
     renderHeaders();
     const keys = $("headers-list").querySelectorAll(".ctl--hk");
@@ -450,6 +500,7 @@
   }
 
   function renderAll() {
+    const cleared = syncHttpTarget();
     renderTabs();
     renderMethods();
     renderMethodMeta();
@@ -457,6 +508,10 @@
     renderPreview();
     renderResult();
     updateInvokeState();
+    if (cleared) {
+      notifyHeadersCleared();
+      if (current()) schedulePreview(0);
+    }
   }
 
   function selectMethod(id, resetTemplate) {
@@ -766,8 +821,17 @@
   function sendPreview() {
     const m = current();
     if (!m || !state.catalogOk) return;
-    const message = { type: "preview", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() };
-    if (state.tab === "http") message.headers = currentHeaders();
+    if (syncHttpTarget()) {
+      renderHeaders();
+      notifyHeadersCleared();
+    }
+    const seq = ++state.previewSeq;
+    cur().previewReq = seq;
+    const message = { type: "preview", method: m.id, tab: state.tab, params: $("params").value, port: currentPort(), seq };
+    if (state.tab === "http") {
+      message.headers = currentHeaders();
+      message.headersTarget = httpTargetKey();
+    }
     host.send(message);
   }
 
@@ -775,12 +839,25 @@
     const t = cur();
     const m = current();
     if ($("btn-invoke").disabled || t.busy || !m) return;
+    // 目标在点击瞬间发生变化时先清头并中止本次发送，等待用户确认新目标后重试。
+    if (state.tab === "http" && syncHttpTarget()) {
+      clearHttpHeadersForTargetChange();
+      renderHeaders();
+      renderPreview();
+      updateInvokeState();
+      notifyHeadersCleared();
+      schedulePreview(0);
+      return;
+    }
     t.busy = true;
     t.result = null;
     renderResult();
     updateInvokeState();
     const message = { type: "invoke", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() };
-    if (state.tab === "http") message.headers = currentHeaders();
+    if (state.tab === "http") {
+      message.headers = currentHeaders();
+      message.headersTarget = httpTargetKey();
+    }
     if (state.tab === "jvm" && t.traceEnabled) {
       message.trace = { enabled: true, maxNodes: 300, minCostNanos: 100000 };
     }
@@ -929,7 +1006,9 @@
         state.bindingPid = null;
         state.manualBusy = false;
         state.autoBusy = false;
+        const cleared = syncHttpTarget();
         renderTargets();
+        renderHeaders();
         if (current()) {
           state.tabs[state.tab].preview = null;
           schedulePreview(0);
@@ -937,6 +1016,7 @@
         renderPreview();
         updateInvokeState();
         if (msg.notice) toast(msg.notice.text, msg.notice.ok);
+        if (cleared) notifyHeadersCleared();
         break;
       }
       case "bound": {
@@ -949,20 +1029,34 @@
         applySettings(msg.settings);
         if (msg.ok) $("manual-pid").value = "";
         if (msg.ok) state.targetsOpen = false;
+        const cleared = syncHttpTarget();
         renderTargets();
-        if (msg.settings && current()) {
+        renderHeaders();
+        if ((msg.settings || cleared) && current()) {
           state.tabs[state.tab].preview = null;
           schedulePreview(0);
         }
         renderPreview();
         updateInvokeState();
         if (msg.message) toast(msg.message, msg.ok);
+        if (cleared) notifyHeadersCleared();
         break;
       }
       case "preview": {
         const tab = tabOfMessage(msg) || state.tab;
         const t = state.tabs[tab];
         if (t.selected !== msg.methodId) break;
+        if (msg.seq !== undefined && msg.seq !== null && msg.seq !== t.previewReq) break;
+        if (!msg.ok && msg.code === "headers_stale") {
+          // 插件判定请求头属于旧目标（例如刷新前遗留的令牌）：清空并重新生成无头预览。
+          clearHttpHeadersForTargetChange();
+          if (state.tab === "http" || tab === "http") renderHeaders();
+          renderPreview();
+          updateInvokeState();
+          notifyHeadersCleared();
+          if (state.tab === "http" && current()) schedulePreview(0);
+          break;
+        }
         t.preview = msg;
         if (tab === state.tab) {
           renderPreview();
@@ -976,8 +1070,19 @@
         if (msg.bound !== undefined) {
           // 对端身份/会话认证失败导致绑定失效：立即同步未绑定状态并刷新进程卡片。
           state.bound = msg.bound || null;
+          const cleared = syncHttpTarget();
           renderTargets();
-          if (msg.code === "binding_expired" && msg.error) toast(msg.error, false);
+          renderHeaders();
+          if (cleared) {
+            if (msg.code === "binding_expired" && msg.error) {
+              toast(msg.error + "；已清空旧的自定义请求头并作废旧预览", false);
+            } else {
+              notifyHeadersCleared();
+            }
+            if (current()) schedulePreview(0);
+          } else if (msg.code === "binding_expired" && msg.error) {
+            toast(msg.error, false);
+          }
         }
         if (msg.methodId !== undefined && msg.methodId !== null && t.selected !== msg.methodId) {
           // 用户已切换离开的方法返回的响应：忽略。
@@ -989,6 +1094,13 @@
         t.result = msg;
         // 新响应总是自动展开响应卡片。
         state.resultOpen = true;
+        if (msg.code === "headers_stale") {
+          clearHttpHeadersForTargetChange();
+          if (state.tab === "http") {
+            renderHeaders();
+            schedulePreview(0);
+          }
+        }
         if (tab === state.tab) {
           renderResult();
           updateInvokeState();
@@ -1049,7 +1161,16 @@
     });
     $("port").addEventListener("input", () => {
       state.portTouched = true;
-      schedulePreview();
+      const cleared = syncHttpTarget();
+      if (cleared) {
+        renderHeaders();
+        renderPreview();
+        updateInvokeState();
+        notifyHeadersCleared();
+        schedulePreview(0);
+      } else {
+        schedulePreview();
+      }
     });
     const togglePreview = () => {
       const t = cur();

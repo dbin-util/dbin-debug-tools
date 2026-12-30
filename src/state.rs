@@ -53,6 +53,10 @@ pub(crate) struct Bound {
     pub(crate) pid: String,
     pub(crate) app: String,
     pub(crate) http_port: u16,
+    /// 本次绑定身份的非秘密指纹（由 PID、Agent 端口与随机令牌派生，不可逆推令牌）。
+    /// 页面把它与实际目标端口、context-path 一起用于绑定自定义请求头；
+    /// 解绑 / 失效 / 重新挂载后身份变化，旧请求头不再匹配新目标。
+    pub(crate) id: String,
     /// 本次绑定生成的 256 位会话密钥（令牌），只保存在插件内存中：
     /// 不写入工程文件、不放进进程命令行、不发送给 Webview 页面或日志。
     pub(crate) token: String,
@@ -101,6 +105,7 @@ pub(crate) fn bound_json(bound: &Bound) -> Value {
     json!({
         "pid": bound.pid,
         "app": bound.app,
+        "id": bound.id,
         "httpPort": bound.http_port,
         "attachedByUs": bound.attached_by_us,
         "manual": bound.manual,
