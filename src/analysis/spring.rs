@@ -489,8 +489,13 @@ fn template_json(endpoint_params: &[ParamInfo], http: bool, paths: &[String], fi
                 map.insert(p.key.clone(), value);
             }
             Place::Body => {
-                // 请求体就是对象本身，因此工程 POJO 的字段直接放在模板顶层。
-                if let Some(Value::Object(obj)) = sample_pojo(&p.ty, fields, MAX_FIELDS_DEPTH) {
+                if !http {
+                    // 进程内直调按声明参数名逐参传值（与 HTTP 的“请求体即顶层对象”不同），
+                    // @RequestBody 参数同样以参数名为键，值是该对象的字段模板。
+                    let value = sample_pojo(&p.ty, fields, MAX_FIELDS_DEPTH).unwrap_or_else(|| sample_zero(&p.ty));
+                    map.insert(p.key.clone(), value);
+                } else if let Some(Value::Object(obj)) = sample_pojo(&p.ty, fields, MAX_FIELDS_DEPTH) {
+                    // HTTP 请求体就是对象本身，因此工程 POJO 的字段直接放在模板顶层。
                     for (k, v) in obj {
                         if !map.contains_key(&k) {
                             map.insert(k, v);
@@ -742,6 +747,41 @@ public class OrderController {
         assert_eq!(save.jvm_template, "{\n  \"u\": {\n    \"name\": \"\",\n    \"age\": 0\n  }\n}");
         assert_eq!(save.to_json()["template"], save.template);
         assert_eq!(save.to_json()["jvmTemplate"], save.jvm_template);
+    }
+
+    #[test]
+    fn request_body_pojo_uses_param_name_in_jvm_template() {
+        const SRC: &str = r#"package com.demo.web;
+
+@RestController
+public class ReportController {
+    @PostMapping("/queryByParam")
+    public String queryByParam(@RequestBody ReportExamineParam param) {
+        return null;
+    }
+}
+"#;
+        let file = java::parse(SRC).unwrap();
+        let mut fields = Fields::new();
+        fields.insert(
+            "ReportExamineParam".to_owned(),
+            PojoInfo {
+                fields: vec![("reportId".to_owned(), "Integer".to_owned()), ("name".to_owned(), "String".to_owned())],
+                enum_values: Vec::new(),
+            },
+        );
+        let eps = endpoints_with(&file, &fields);
+        let ep = &eps[0];
+        // HTTP 请求体：POJO 字段直接在顶层。
+        assert_eq!(ep.template, "{\n  \"reportId\": 0,\n  \"name\": \"\"\n}");
+        // 进程内直调：必须以声明参数名 `param` 为键，否则 build_jvm 会报“缺少参数：param”。
+        assert_eq!(ep.jvm_template, "{\n  \"param\": {\n    \"reportId\": 0,\n    \"name\": \"\"\n  }\n}");
+        let params: serde_json::Value = serde_json::from_str(&ep.jvm_template).unwrap();
+        let built = crate::invoke::jvm::build_jvm(ep, &params).expect("jvm template is callable");
+        let crate::invoke::Built::Jvm { call, .. } = built else { panic!("jvm call") };
+        assert_eq!(call.args.len(), 1);
+        assert_eq!(call.args[0]["reportId"], 0);
+        assert_eq!(call.args[0]["name"], "");
     }
 
     #[test]

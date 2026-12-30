@@ -2,36 +2,41 @@
 
 在编辑器里直接调用你正在读的方法——插件把**随签名包内置的自研轻量 Agent（`dbin-agent`）**挂载到当前工程的 JVM，然后在侧边面板里填一段 JSON 参数，点「调用」。编辑器行号列（IDEA 折叠箭头旁）的每个方法声明行都有可点击的调用按钮（`gutter-actions` 的 `run` 图标），点击后打开面板、选中该方法并填入参数模板；也可通过方法行右键 **Invoke This Method…** 定位并调用。
 
-- **进程内调用** Tab（`tab = "jvm"`，默认）：列出类里所有可调用的 public 方法——包括 Controller 里的 Spring 映射方法——通过内置 Agent 在目标 JVM 进程内直接调用（结构化 JSON 参数，不拼接 OGNL 或其它脚本），把返回值带回面板。
+- **进程内调用** Tab（`tab = "jvm"`，默认）：列出类里所有可调用的 public 方法——包括 Controller 里的 Spring 映射方法——通过内置 Agent 在目标 JVM 进程内直接调用（结构化 JSON 参数，不拼接 OGNL 或其它脚本），把返回值带回面板；可按次勾选「Trace 本次调用」，采集最终目标方法内同步调用点的耗时树。
 - **HTTP 调用** Tab（`tab = "http"`，可选，仅 Spring MVC 映射）：按声明的映射向 `127.0.0.1` 上的目标应用发出真实的 HTTP 请求；GET 路径模板里的 `{id}` 会自动从 JSON 中识别成路径参数。
 
 两个 Tab 各自维护选中的方法、参数 JSON、预览和响应，切换时不会互相覆盖。自动匹配不到、或者同时匹配到多个进程时，可以在「目标进程」卡片里点击进程，或直接**手动输入 PID 绑定**。「调用」按钮固定在面板最下方。
 
-**自研 Agent 与包体积**：0.3.9 彻底移除了第三方 Arthas 运行时（`arthas-core.jar` / `arthas-boot.jar` / `arthas-agent.jar` / `arthas-spy.jar` / `arthas-client.jar` 等合计约 17.8 MB）。取而代之的是一个 **113,262 字节（约 110.6 KiB）**、源码完全可读且可字节级复现构建的 `dbin-agent.jar`。release 组件 `dist/plugin.wasm` 为 **749,938 字节（约 732 KiB）**（0.3.8 为 18.58 MB），签名安装包压缩后约 **360 KiB**。挂载、探测、调用全程**不需要任何外网下载，也绝不主动访问外网**。
+**自研 Agent 与包体积**：0.3.9 彻底移除了第三方 Arthas 运行时（`arthas-core.jar` / `arthas-boot.jar` / `arthas-agent.jar` / `arthas-spy.jar` / `arthas-client.jar` 等合计约 17.8 MB）。当前 `dbin-agent.jar` 为 **311,945 字节（约 304.6 KiB）**，加入固定版本、私有包名重定位的 ASM 与 bootstrap TraceSpy，实现按次调用点 Trace；仍不内置完整 Arthas 运行时。Agent 源码完全可读且可字节级复现构建，挂载、探测、调用和 Trace 全程**不需要任何外网下载，也绝不主动访问外网**。
 
-## 内置 Agent（dbin-agent 1.0.2）
+## 内置 Agent（dbin-agent 1.1.0）
 
-`assets/dbin-agent.jar` 在编译时通过 `include_bytes!` 嵌入已签名的 `dist/plugin.wasm`，绑定时释放到插件私有数据目录（`fs.plugin_dir()`，无需额外文件系统权限），执行 `java -jar <私有目录>/dbin-agent-1.0.2.jar <pid> <httpPort>` 通过 JDK Attach API 挂载。
+`assets/dbin-agent.jar` 在编译时通过 `include_bytes!` 嵌入 `dist/plugin.wasm`，绑定时释放到插件私有数据目录（`fs.plugin_dir()`，无需额外文件系统权限），执行 `java -jar <私有目录>/dbin-agent-1.1.0.jar <pid> <httpPort>` 通过 JDK Attach API 挂载。
+
+启动器兼容 PATH 中 JDK 8 及以上版本：JDK 8 的 Attach API 位于 `lib/tools.jar`（`java -jar` 默认不在类路径上），启动器会自动定位并加载；PATH 中 java 与目标 JVM 的 JDK 版本不同时（如用 JDK 17/21 启动器挂载 JDK 8![](<make app>) 目标），两代 JDK 的 attach 返回码格式差异会让原生客户端在 Agent 已成功加载后误报 `AgentLoadException: 0` / `Non-numeric value found - int expected`，启动器会改用本次会话令牌完成零秘密 challenge 证明，确认 Agent 确实已在目标 PID 的本次端口监听后才判定挂载成功，否则保留原始错误。
 
 ### 组成与第三方代码说明
 
-Jar 大小固定为 **113,262**，SHA-256 为 **`ea3f075a5a4e68ae67cdfbc63946706c5941e1735cca9a45869943fa0ba941c1`**（Rust 单测与构建脚本双重锁定）：
+Jar 大小固定为 **311,945**，SHA-256 为 **`1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963`**（Rust 单测与构建脚本双重锁定）：
 
 | 内容 | 来源与用途 |
 | --- | --- |
 | `io.github.dbin.agent.AgentEntry` | 自研：外部启动器（读取 stdin 令牌、JDK Attach `loadAgent`）与进程内入口（`agentmain`） |
 | `io.github.dbin.agent.AgentServer` | 自研：仅绑定 `127.0.0.1` 的 HTTP 服务（仅 `/api`），零秘密挑战应答证明 + 加密信封鉴权、超时控制 |
 | `io.github.dbin.agent.Invoker` | 自研：实例查找（VmTool / Spring 容器）、反射参数转换、重载选择、Jackson 桥接与返回值序列化 |
+| `io.github.dbin.agent.TraceEngine`、`TraceBootstrap` | 自研：精确增强最终选中的方法、记录同步调用点、限制节点数与时长，并在调用结束后恢复字节码 |
+| `trace/trace-spy.jar` | 自研 bootstrap Spy：让任意业务 ClassLoader 的增强代码都能安全回调 Agent；回调异常会被隔离，不改变业务控制流 |
 | `io.github.dbin.agent.Json` | 自研：无第三方依赖的 JSON 解析/序列化器（避免把 JSON 库 fat jar 塞进目标 JVM） |
+| `io/dbin/trace/asm/**` | ASM 9.7.1（BSD-3-Clause）：构建时校验固定 SHA-256 并从 `org.objectweb.asm` 等长重定位，避免与目标应用自己的 ASM 冲突 |
 | `arthas/VmTool.java`、`VmToolMXBean.java` | 上游 Arthas 4.3.6 官方源码（Apache-2.0，保留原版权头）：仅用于 `getInstances` 枚举存活实例（JVMTI） |
 | `native/libArthasJniLibrary*`（4 个平台小库） | 来自官方 `arthas-packaging-4.3.6-bin.zip` 的 VmTool JNI 小库（macOS dylib、Linux x64/aarch64 so、Windows x64 dll），单独提取、SHA-256 锁定，运行时按需解压到临时文件并 `System.load` |
-| `META-INF/LICENSE-APACHE-2.0`、`META-INF/NOTICE-ARTHAS` | Apache-2.0 许可证与上游 NOTICE，随 jar 分发并保留在仓库 `tools/agent/licenses/` |
+| `META-INF/LICENSE-APACHE-2.0`、`META-INF/NOTICE-ARTHAS`、`META-INF/LICENSE-ASM` | Arthas/VmTool 与 ASM 的许可证、NOTICE，随 jar 分发并保留在仓库 `tools/agent/licenses/` |
 
-Spring 容器访问**全部通过接口反射**完成（`ApplicationContext`、`Environment`、`AutowireCapableBeanFactory`），适配 Spring Boot fat jar 的 `LaunchedURLClassLoader` 和自定义上下文类加载器。除 VmTool JNI 小库外没有任何第三方 Java 依赖，也不使用类重定义/重转换能力（manifest 中 `Can-Redefine-Classes: false`、`Can-Retransform-Classes: false`）。
+Spring 容器访问**全部通过接口反射**完成（`ApplicationContext`、`Environment`、`AutowireCapableBeanFactory`），适配 Spring Boot fat jar 的 `LaunchedURLClassLoader` 和自定义上下文类加载器。Trace 使用重定位后的 ASM 9.7.1；manifest 保持 `Can-Redefine-Classes: false`，仅开启 `Can-Retransform-Classes: true`，且只有用户按次开启 Trace 时才临时重转换最终选中的目标类。
 
 ### 可复现构建与校验
 
-构建脚本 `scripts/build_agent.py` 使用 `javac --release 8 -encoding UTF-8` 编译 `tools/agent/src`，zip 条目按名称排序、固定时间戳 `1980-01-01`、固定压缩级别与权限，因此同一源码重建出的 jar **逐字节一致**。4 个原生小库在构建前强制核对固定 SHA-256（也可通过 `--from-zip` 从官方 zip 刷新并校验）。
+构建脚本 `scripts/build_agent.py` 使用 `javac --release 8 -encoding UTF-8` 编译 Agent 与独立 bootstrap Spy，构建前强制核对 4 个原生小库和 ASM 9.7.1 JAR 的固定 SHA-256；外层 Agent JAR 与嵌套 Spy JAR 的条目均按名称排序，并固定时间戳 `1980-01-01`、压缩级别和权限，因此同一源码重建出的 jar **逐字节一致**。原生库也可通过 `--from-zip` 从官方 zip 刷新并校验。
 
 ```sh
 # 校验已提交 jar 与当前 Java 源码重建结果字节一致
@@ -46,6 +51,17 @@ python3 scripts/build_agent.py --from-zip arthas-packaging-4.3.6-bin.zip
 ```
 
 官方 `arthas-packaging-4.3.6-bin.zip` 的固定 SHA-256 为 `5b115d84a740073d61d456c950a357c60513ffb527df1a73e4f838627c653b97`（仅构建期离线提取 4 个原生小库使用，运行期不下载、不读取该 zip）。
+
+### 自研调用点 Trace
+
+「Trace 本次调用」是自研的调用点追踪能力，功能语义类似 Arthas `trace`，但不会启动 Arthas runtime、telnet 或第二个 HTTP listener。开关默认关闭，只在 JVM Tab 显示；开启后，Trace 配置随现有加密信封发给 Agent，Agent 精确定位最终选中的方法描述符，临时增强该方法，执行一次业务调用后立即移除 transformer 并重转换目标类恢复字节码。业务返回值与 Trace 结果分开返回；增强不可用、类不可重转换或已有另一个 Trace 时，本次会降级为普通调用并单独展示 Trace 失败原因。
+
+第一版边界：
+
+- 只采集最终目标方法字节码中的同步方法调用点，不跨线程传播到线程池、异步任务或 Reactor 流。
+- 构造器调用和 `invokedynamic` 暂不增强；JDK 动态代理、接口/抽象方法、native 方法会降级为普通调用。
+- 同一 JVM 同时只允许一个 Trace；默认最多记录 300 个节点，页面默认过滤低于 100 微秒的调用点。
+- watchdog 到期会停采并恢复增强，但 Java 无法安全强杀忽略中断的业务方法；此时目标方法可能仍在运行。
 
 ## 安全模型（对齐市场评审要求）
 
@@ -205,12 +221,13 @@ scripts/pack.py              生成未签名 .oiplugin（只含清单引用文�
 
 ## 构建、测试与打包
 
-需要 Rust（edition 2024）与 `wasm32-wasip2` 目标；复现 Agent jar 另需 JDK 8+ 的 `javac` 和 Python 3：
+需要 Rust（edition 2024）与 `wasm32-wasip2` 目标；复现 Agent jar 另需 JDK 9+ 的 `javac`（产物仍为 Java 8 字节码）和 Python 3：
 
 ```sh
 rustup target add wasm32-wasip2
 python3 scripts/build_agent.py --check
-cargo test                                   # 97 个 Rust 单元测试（MockHost）
+python3 scripts/test_trace_e2e.py             # attach 真实 JVM，验证 Trace 调用点与调用后字节码恢复
+cargo test                                   # 99 个 Rust 单元测试（MockHost）
 cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
 openidea-plugin check .

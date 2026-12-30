@@ -29,7 +29,7 @@ pub struct Target {
 
 /// 内置自研 mini-agent 的版本，必须与 `tools/agent` 中 `AgentEntry.VERSION` 一致
 /// （单测会校验两者同步）。
-pub const BUNDLED_AGENT_VERSION: &str = "1.0.2";
+pub const BUNDLED_AGENT_VERSION: &str = "1.1.0";
 const BUNDLED_AGENT_JAR: &[u8] = include_bytes!("../../assets/dbin-agent.jar");
 
 /// 内置 agent jar 在插件数据目录中的文件名。
@@ -39,7 +39,7 @@ pub fn bundled_jar_name() -> String {
 
 /// 确保内置 `dbin-agent.jar` 存在于插件私有目录（API 1.3 `fs.plugin-dir`，
 /// 无需文件系统授权）并返回绝对路径。文件缺失或大小不一致时重写；
-/// 文件只有约 111 KB，远小于宿主单次 16 MiB 写入上限，无需分片或额外校验工具。
+/// 文件约 310 KB，远小于宿主单次 16 MiB 写入上限，无需分片或额外校验工具。
 pub fn ensure_bundled_jar() -> Result<String, String> {
     let dir = host::fs::plugin_dir().map_err(|e| format!("无法获取插件数据目录：{e}"))?;
     let path = format!("{}/{}", dir.trim_end_matches(['/', '\\']), bundled_jar_name());
@@ -556,6 +556,8 @@ pub struct InvokeOutcome {
     pub value: String,
     /// 实例获取方式：`None` 表示存活实例或静态直调；`Some("springBean")` 或 `Some("newInstance")`。
     pub via: Option<String>,
+    /// 本次调用点 Trace 的结构化结果；未开启 Trace 时为空。
+    pub trace: Option<Value>,
 }
 
 /// 通过内置 Agent 在目标 JVM 内调用一个方法。
@@ -571,11 +573,12 @@ pub fn invoke(
     is_static: bool,
     args: &[Value],
     use_jackson: bool,
+    trace: Option<Value>,
     timeout_ms: u32,
 ) -> Result<InvokeOutcome, AgentFailure> {
     // 客户端在放弃前给服务端留出回复超时消息的时间。
     let server_timeout = timeout_ms.saturating_sub(1500).max(500);
-    let body = json!({
+    let mut body = json!({
         "action": "invoke",
         "className": class_name,
         "beanName": bean_name,
@@ -585,6 +588,10 @@ pub fn invoke(
         "useJackson": use_jackson,
         "timeoutMs": server_timeout,
     });
+    if let Some(trace) = trace {
+        // Trace 配置放在现有加密信封中，页面无法直接访问 Agent 会话或字节码接口。
+        body["trace"] = trace;
+    }
     let parsed = call_api(port, expected_pid, token, body, timeout_ms)?;
     let value = match parsed.get("value") {
         Some(Value::String(s)) => s.clone(),
@@ -592,7 +599,8 @@ pub fn invoke(
         None => String::new(),
     };
     let via = parsed.get("via").and_then(Value::as_str).map(str::to_owned);
-    Ok(InvokeOutcome { value, via })
+    let trace = parsed.get("trace").cloned();
+    Ok(InvokeOutcome { value, via, trace })
 }
 
 /// 测试专用的纯 Rust 协议服务端模拟：与 Java `AgentServer` 同样校验挑战 nonce、
@@ -693,7 +701,7 @@ mod tests {
 
     const JPS: &str = "800 /opt/homebrew/Cellar/jenkins/2.528/libexec/jenkins.war --httpPort=7000\n\
 14294 com.dbin.demoboot3.Demoboot3Application -Dspring.output.ansi.enabled=always\n\
-14391 /Users/dbin/project/plugin/dbin-agent-1.0.2.jar 14294 8563\n\
+14391 /Users/dbin/project/plugin/dbin-agent-1.1.0.jar 14294 8563\n\
 20156 com.demo.DemoApp\n\
 20995 jdk.jcmd/sun.tools.jps.Jps -lvm -Dapplication.home=/opt/jdk\n";
 
@@ -738,7 +746,7 @@ mod tests {
     fn bundled_agent_jar_matches_the_reproducible_build_hash_and_version() {
         assert_eq!(
             crypto::sha256_hex(BUNDLED_AGENT_JAR),
-            "ea3f075a5a4e68ae67cdfbc63946706c5941e1735cca9a45869943fa0ba941c1"
+            "1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963"
         );
         let src = include_str!("../../tools/agent/src/io/github/dbin/agent/AgentEntry.java");
         assert!(src.contains(&format!("VERSION = \"{BUNDLED_AGENT_VERSION}\"")), "AgentEntry.VERSION must match BUNDLED_AGENT_VERSION");
@@ -809,9 +817,10 @@ mod tests {
             }
         });
         let args = vec![json!({"name": "bob", "age": 7})];
-        let out = invoke(8563, Some("14294"), &token, "com.demo.UserService", "userService", "save", false, &args, true, 10_000).unwrap();
+        let out = invoke(8563, Some("14294"), &token, "com.demo.UserService", "userService", "save", false, &args, true, None, 10_000).unwrap();
         assert_eq!(out.value, "{\"name\":\"bob\"}");
         assert_eq!(out.via.as_deref(), Some("springBean"));
+        assert!(out.trace.is_none());
 
         let reqs = host.requests();
         let challenge_raw = String::from_utf8_lossy(reqs[0].body.as_deref().unwrap());
@@ -826,9 +835,40 @@ mod tests {
             assert!(!sealed_raw.contains(secret), "plaintext secret {secret} leaked in outer envelope: {sealed_raw}");
         }
 
-        let err = invoke(8563, Some("14294"), &token, "com.demo.Boom", "", "run", false, &[], false, 10_000).unwrap_err();
+        let err = invoke(8563, Some("14294"), &token, "com.demo.Boom", "", "run", false, &[], false, None, 10_000).unwrap_err();
         assert!(!err.binding_expired, "business timeout at a debug breakpoint must not expire binding: {err:?}");
         assert!(err.message.contains("调试断点") && err.message.contains("10 秒"), "{}", err.message);
+    }
+
+    #[test]
+    fn trace_options_stay_inside_the_sealed_request_and_results_are_returned_structurally() {
+        let token = generate_token();
+        let host = mock_agent(&token, "14294", |payload| {
+            if payload["action"] == "invoke" {
+                assert_eq!(payload["trace"]["enabled"], true);
+                assert_eq!(payload["trace"]["maxNodes"], 300);
+                Some(json!({
+                    "state": "SUCCEEDED",
+                    "value": "ok",
+                    "trace": {
+                        "ok": true,
+                        "costNanos": 1234,
+                        "children": [{ "className": "com.demo.Dao", "methodName": "save", "costNanos": 900 }]
+                    }
+                }))
+            } else {
+                None
+            }
+        });
+        let trace = json!({ "enabled": true, "maxNodes": 300, "minCostNanos": 100000 });
+        let out = invoke(8563, Some("14294"), &token, "com.demo.Service", "service", "run", false,
+                         &[], false, Some(trace), 10_000).unwrap();
+        assert_eq!(out.value, "ok");
+        assert_eq!(out.trace.as_ref().unwrap()["children"][0]["methodName"], "save");
+
+        let requests = host.requests();
+        let sealed = String::from_utf8_lossy(requests[1].body.as_deref().unwrap());
+        assert!(!sealed.contains("maxNodes") && !sealed.contains("com.demo.Dao"), "Trace 数据不得明文出现在信封外层：{sealed}");
     }
 
     #[test]
@@ -845,7 +885,7 @@ mod tests {
             Ok(resp(200, json!({ "state": "SUCCEEDED", "agent": "dbin-agent", "pid": 14294, "proof": "0".repeat(64) })))
         });
         let token = generate_token();
-        let err = invoke(8563, Some("14294"), &token, "com.corp.SecretService", "secretService", "decryptSecret", false, &[json!("topSecretRawArg99")], false, 10_000).unwrap_err();
+        let err = invoke(8563, Some("14294"), &token, "com.corp.SecretService", "secretService", "decryptSecret", false, &[json!("topSecretRawArg99")], false, None, 10_000).unwrap_err();
         assert!(err.binding_expired, "peer proof mismatch must mark binding expired");
         assert!(err.message.contains("绑定已失效") && err.message.contains("重新绑定"), "{}", err.message);
         let all_sent = captured.borrow().join("\n");
@@ -883,7 +923,7 @@ mod tests {
             // 抢占者尝试伪造一个 200 响应（MAC 必然错误）。
             Ok(resp(200, json!({ "sealed": true, "nonce": "a".repeat(32), "data": "abcd", "mac": "b".repeat(64) })))
         });
-        let err = invoke(8563, Some("14294"), &token, "com.corp.Vault", "", "open", false, &[json!("hunter2-pass")], false, 10_000).unwrap_err();
+        let err = invoke(8563, Some("14294"), &token, "com.corp.Vault", "", "open", false, &[json!("hunter2-pass")], false, None, 10_000).unwrap_err();
         assert!(err.binding_expired && err.message.contains("MAC"), "{}", err.message);
         let bodies = stolen_bodies.borrow();
         let envelope_reqs: Vec<&String> = bodies.iter().filter(|b| b.contains("\"sealed\":true")).collect();
@@ -943,17 +983,17 @@ mod tests {
             Ok(ProcessOutput { status: Some(0), stdout: "dbin-agent attached to pid 7 on 127.0.0.1:8564\n".into(), stderr: String::new() })
         });
         let token = generate_token();
-        attach("/tmp/plugin/dbin-agent-1.0.2.jar", "7", 8564, &token).unwrap();
+        attach("/tmp/plugin/dbin-agent-1.1.0.jar", "7", 8564, &token).unwrap();
         assert_eq!(seen_stdin.borrow().as_slice(), &[Some(token.clone())], "token must arrive on stdin");
         let run = host.process_runs().pop().unwrap();
         assert_eq!(run.program, "java");
-        assert_eq!(run.args, ["-jar", "/tmp/plugin/dbin-agent-1.0.2.jar", "7", "8564"]);
+        assert_eq!(run.args, ["-jar", "/tmp/plugin/dbin-agent-1.1.0.jar", "7", "8564"]);
         assert!(run.args.iter().all(|a| !a.contains(&token)), "token must never appear in argv");
 
         host.on_process("java", |_, _| {
             Ok(ProcessOutput { status: Some(1), stdout: String::new(), stderr: "java.io.IOException: Attach not supported\n".into() })
         });
-        let err = attach("/tmp/plugin/dbin-agent-1.0.2.jar", "7", 8564, &token).unwrap_err();
+        let err = attach("/tmp/plugin/dbin-agent-1.1.0.jar", "7", 8564, &token).unwrap_err();
         assert!(err.contains("Attach not supported"), "{err}");
         assert!(attach("/tmp/jar", "7; rm -rf /", 8564, &token).is_err());
         assert!(attach("/tmp/jar", "7", 8564, "short-token").is_err());

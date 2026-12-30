@@ -80,10 +80,15 @@ final class Invoker {
         boolean useJackson = Boolean.TRUE.equals(req.get("useJackson"));
         List<Object> args = req.get("args") instanceof List<?>
                 ? (List<Object>) req.get("args") : Collections.emptyList();
+        long timeoutMs = req.get("timeoutMs") instanceof Number
+                ? ((Number) req.get("timeoutMs")).longValue() : 300000L;
 
-        Map<String, Object> res = AgentServer.ok();
+        // Trace 配置和结果绑定当前工作线程；普通请求会创建关闭状态的轻量上下文。
+        TraceEngine.beginRequest(req.get("trace"), timeoutMs);
+        Map<String, Object> res = null;
         List<String> trace = new ArrayList<String>();
         try {
+            res = AgentServer.ok();
             InvocationDone done;
             if (isStatic) {
                 done = invokeStatic(className, method, args, useJackson, trace);
@@ -94,13 +99,19 @@ final class Invoker {
             if (done.via != null) {
                 res.put("via", done.via);
             }
-            return res;
         } catch (TargetError e) {
-            return AgentServer.fail(e.getMessage());
+            res = AgentServer.fail(e.getMessage());
         } catch (Throwable t) {
             String extra = trace.isEmpty() ? "" : "（已尝试：" + join(trace, "；") + "）";
-            return AgentServer.fail(AgentServer.errorText(t) + extra);
+            res = AgentServer.fail(AgentServer.errorText(t) + extra);
+        } finally {
+            // 无论业务成功还是异常，都附加已经生成的 Trace 结果并清理 ThreadLocal。
+            if (res == null) {
+                res = AgentServer.fail("调用未产生结果");
+            }
+            TraceEngine.finishRequest(res);
         }
+        return res;
     }
 
     static boolean jacksonReady() {
@@ -307,7 +318,8 @@ final class Invoker {
             }
             try {
                 trySetAccessible(m);
-                Object result = m.invoke(targetObj, converted);
+                // 最终 Method 已确定后再进入 TraceEngine，保证重载方法只增强实际调用的描述符。
+                Object result = TraceEngine.invoke(m, targetObj, converted);
                 return serializeResult(result, cl, mapper);
             } catch (InvocationTargetException ite) {
                 Throwable cause = unwrap(ite);

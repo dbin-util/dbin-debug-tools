@@ -42,7 +42,7 @@
   const TABS = ["jvm", "http"];
   const tabOfMode = (mode) => (mode === "http" ? "http" : "jvm");
 
-  const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false });
+  const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false, traceEnabled: false });
 
   const state = {
     catalogOk: false,
@@ -526,6 +526,11 @@
     const p = t.preview;
     const hint = $("invoke-hint");
     const btn = $("btn-invoke");
+    const traceToggle = $("trace-toggle");
+    const traceInput = $("trace-enabled");
+    traceToggle.hidden = state.tab !== "jvm";
+    traceInput.checked = !!state.tabs.jvm.traceEnabled;
+    traceInput.disabled = state.tab !== "jvm" || t.busy;
     // 按钮不可用时，在按钮正上方说明原因。
     let reason = "";
     let canSwitchHttp = false;
@@ -544,8 +549,8 @@
     const enabled = !!(m && p && p.ok && p.methodId === t.selected) && !t.busy && !reason;
     btn.disabled = !enabled;
     $("btn-invoke-text").textContent = t.busy
-      ? (state.tab === "http" ? "请求中…" : "调用中…")
-      : (state.tab === "http" ? "发送 HTTP 请求" : "调用");
+      ? (state.tab === "http" ? "请求中…" : t.traceEnabled ? "Trace 调用中…" : "调用中…")
+      : (state.tab === "http" ? "发送 HTTP 请求" : t.traceEnabled ? "调用并 Trace" : "调用");
     hint.hidden = !reason;
     hint.className = "hint" + (reason ? " hint--err" : "");
     hint.textContent = "";
@@ -559,6 +564,55 @@
         hint.appendChild(sw);
       }
     }
+  }
+
+  function formatTraceCost(nanos) {
+    const value = Number(nanos || 0);
+    if (value >= 1000000000) return (value / 1000000000).toFixed(3) + " s";
+    if (value >= 1000000) return (value / 1000000).toFixed(3) + " ms";
+    if (value >= 1000) return (value / 1000).toFixed(1) + " μs";
+    return value + " ns";
+  }
+
+  function renderTraceNode(node, host) {
+    const wrap = el("div", "trace-node");
+    const line = el("div", "trace-node__line");
+    line.appendChild(el("span", "trace-node__cost", formatTraceCost(node.costNanos)));
+    const method = (node.className || "?") + "#" + (node.methodName || "?");
+    line.appendChild(el("span", "trace-node__method", method));
+    if (Number(node.lineNumber) > 0) line.appendChild(el("span", "trace-node__line-no", ":" + node.lineNumber));
+    wrap.appendChild(line);
+    if (node.throwable) wrap.appendChild(el("div", "trace-node__error", node.throwable));
+    for (const child of node.children || []) renderTraceNode(child, wrap);
+    host.appendChild(wrap);
+  }
+
+  function renderTrace(trace, body) {
+    const box = el("div", "trace-tree");
+    const head = el("div", "trace-tree__head");
+    head.appendChild(el("span", "trace-tree__title", "调用点 Trace"));
+    if (trace.ok) {
+      const meta = formatTraceCost(trace.costNanos) + " · " + Number(trace.instrumentedCalls || 0) + " 个调用点";
+      head.appendChild(el("span", "trace-tree__meta", meta));
+      box.appendChild(head);
+      const root = {
+        className: trace.className,
+        methodName: trace.methodName,
+        descriptor: trace.descriptor,
+        lineNumber: -1,
+        costNanos: trace.costNanos,
+        throwable: trace.throwable,
+        children: trace.children || [],
+      };
+      renderTraceNode(root, box);
+      if (trace.truncated) box.appendChild(el("div", "note", "· Trace 节点达到上限，后续调用点未继续记录"));
+      if (trace.warning) box.appendChild(el("div", "res-err", trace.warning));
+    } else {
+      head.appendChild(el("span", "status status--warn", "未采集"));
+      box.appendChild(head);
+      box.appendChild(el("div", "res-err", trace.error || "Trace 失败，业务调用已按原逻辑执行"));
+    }
+    body.appendChild(box);
   }
 
   // ── 渲染：响应 ──────────────────────────────────────────────────────────────
@@ -601,6 +655,7 @@
       } else if (r.via === "springBean" || r.viaSpring) {
         body.appendChild(el("div", "note", "· 类尚未加载或没有实例，已通过 Spring ApplicationContext 获取 Bean 后调用"));
       }
+      if (r.trace) renderTrace(r.trace, body);
       // 原始返回值与调用目标：默认折叠。
       if (r.value || r.command) {
         const more = el("details", "res-more");
@@ -650,7 +705,11 @@
     t.result = null;
     renderResult();
     updateInvokeState();
-    host.send({ type: "invoke", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() });
+    const message = { type: "invoke", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() };
+    if (state.tab === "jvm" && t.traceEnabled) {
+      message.trace = { enabled: true, maxNodes: 300, minCostNanos: 100000 };
+    }
+    host.send(message);
   }
 
   function applyPortDefault(port) {
@@ -921,6 +980,11 @@
       }
     });
     $("btn-invoke").addEventListener("click", invoke);
+    $("trace-enabled").addEventListener("change", (event) => {
+      // Trace 只属于 JVM Tab 的本次调用状态，切换到 HTTP 不会发送该配置。
+      state.tabs.jvm.traceEnabled = !!event.target.checked;
+      updateInvokeState();
+    });
     $("btn-manual-bind").addEventListener("click", manualBind);
     $("manual-pid").addEventListener("keydown", (event) => {
       if (event.key === "Enter") {

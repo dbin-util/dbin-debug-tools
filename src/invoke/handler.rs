@@ -309,6 +309,10 @@ impl DbinDebugTools {
                         "error": "尚未绑定目标进程：请先在上方选择 PID 绑定（进程内调用需要连接到目标 JVM）",
                     });
                 };
+                let trace = msg
+                    .get("trace")
+                    .filter(|value| value.is_object())
+                    .cloned();
                 let started = std::time::Instant::now();
                 let result = agent::invoke(
                     bound.http_port,
@@ -320,6 +324,7 @@ impl DbinDebugTools {
                     call.is_static,
                     &call.args,
                     bound.json_ready,
+                    trace,
                     timeout_ms,
                 );
                 match result {
@@ -344,6 +349,10 @@ impl DbinDebugTools {
                         }
                         if let Some(via) = outcome.via {
                             out["via"] = json!(via);
+                        }
+                        if let Some(trace) = outcome.trace {
+                            // 业务返回与 Trace 分开下发，Trace 失败不会覆盖已成功的业务结果。
+                            out["trace"] = trace;
                         }
                         out
                     }

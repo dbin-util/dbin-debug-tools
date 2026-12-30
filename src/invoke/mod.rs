@@ -13,7 +13,7 @@
 
 pub(crate) mod handler;
 mod http;
-mod jvm;
+pub(crate) mod jvm;
 
 use serde_json::{Map, Value, json};
 

@@ -7,6 +7,8 @@ import java.io.InputStream;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 
 /**
  * Entry point of dbin-agent.jar.
@@ -23,7 +25,7 @@ import java.lang.reflect.Method;
  * agent refuses to start (fail closed). No network download, no outbound calls.
  */
 public final class AgentEntry {
-    public static final String VERSION = "1.0.2";
+    public static final String VERSION = "1.1.0";
 
     private AgentEntry() {}
 
@@ -44,19 +46,58 @@ public final class AgentEntry {
             File selfJar = new File(AgentEntry.class.getProtectionDomain().getCodeSource().getLocation().toURI());
 
             // Use JDK Attach API via reflection (available on JDK 8 through current JDKs).
-            Class<?> vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+            // JDK 8 puts com.sun.tools.attach in <JDK>/lib/tools.jar, which is not on the
+            // class path of `java -jar`; fall back to loading it from tools.jar when the
+            // runtime itself does not provide the API (JDK 9+ modules do).
+            Class<?> vmClass;
+            try {
+                vmClass = Class.forName("com.sun.tools.attach.VirtualMachine");
+            } catch (ClassNotFoundException notOnClasspath) {
+                URL toolsJar = locateToolsJar();
+                if (toolsJar == null) {
+                    throw new IllegalStateException(
+                            "无法加载 Attach API：需要完整 JDK 8+（JDK 8 的 lib/tools.jar 不存在，JRE 不能挂载 Agent）",
+                            notOnClasspath);
+                }
+                URLClassLoader toolsLoader = new URLClassLoader(new URL[] { toolsJar }, AgentEntry.class.getClassLoader());
+                vmClass = Class.forName("com.sun.tools.attach.VirtualMachine", true, toolsLoader);
+            }
             Method attachMethod = vmClass.getMethod("attach", String.class);
             Method loadAgentMethod = vmClass.getMethod("loadAgent", String.class, String.class);
             Method detachMethod = vmClass.getMethod("detach");
             Object vm = attachMethod.invoke(null, pid);
+            Throwable loadFailure = null;
             try {
                 loadAgentMethod.invoke(vm, selfJar.getAbsolutePath(), port + " " + token);
+            } catch (InvocationTargetException loadError) {
+                Throwable cause = unwrap(loadError);
+                // JDK 8 与 JDK 9+ 的 attach 协议返回码格式不同，跨版本时目标 JVM 已成功加载
+                // Agent，但启动器会在解析返回值时抛异常（新客户端读 JDK 8 目标得到
+                // AgentLoadException: 0，JDK 8 客户端读新目标得到 IOException:
+                // Non-numeric value found - int expected）。这类有歧义的结果不能只看异常，
+                // 必须用本次会话令牌完成 challenge 证明，确认 Agent 确实已在目标 PID 的
+                // 本次端口上监听，才算挂载成功；否则保留原始错误。
+                boolean verified = false;
+                if (isCrossVersionAmbiguous(cause)) {
+                    try {
+                        verified = AgentServer.challengeVerified(port, token, pid);
+                    } catch (Throwable ignored) {
+                        // 精简运行时可能缺少 jdk.httpserver，无法验证则保留原始错误。
+                        verified = false;
+                    }
+                }
+                if (!verified) {
+                    loadFailure = cause;
+                }
             } finally {
                 try {
                     detachMethod.invoke(vm);
                 } catch (Throwable ignored) {
                     // best effort detach
                 }
+            }
+            if (loadFailure != null) {
+                throw loadFailure;
             }
             System.out.println("dbin-agent attached to pid " + pid + " on 127.0.0.1:" + port);
         } catch (Throwable t) {
@@ -124,5 +165,50 @@ public final class AgentEntry {
             t = t.getCause();
         }
         return t;
+    }
+
+    /**
+     * JDK 8 的 Attach API 位于 &lt;JDK&gt;/lib/tools.jar（java -jar 时不在类路径上）。
+     * java.home 在 JDK 8 下指向 &lt;JDK&gt;/jre，因此优先查 ../lib/tools.jar。
+     */
+    private static URL locateToolsJar() {
+        String javaHome = System.getProperty("java.home", "");
+        if (javaHome.isEmpty()) {
+            return null;
+        }
+        File home = new File(javaHome);
+        File[] candidates = new File[] {
+            new File(home, "../lib/tools.jar"),
+            new File(home, "lib/tools.jar"),
+        };
+        for (File candidate : candidates) {
+            if (candidate.isFile()) {
+                try {
+                    return candidate.getCanonicalFile().toURI().toURL();
+                } catch (Exception ignored) {
+                    // try next candidate
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 是否为 JDK 8 与 JDK 9+ 之间 attach 返回码格式差异造成的歧义异常。
+     * 命中时目标 JVM 可能已经成功加载 Agent，必须再用 challenge 证明确认。
+     */
+    private static boolean isCrossVersionAmbiguous(Throwable cause) {
+        if (cause == null) {
+            return false;
+        }
+        String className = cause.getClass().getName();
+        String message = cause.getMessage() == null ? "" : cause.getMessage().trim();
+        if ("com.sun.tools.attach.AgentLoadException".equals(className)) {
+            // 新客户端读取 JDK 8 目标：旧协议只回整数返回码，成功即 "0"（目标总是回 0，
+            // 失败信息只打印在目标 JVM 的 stderr），新客户端不识别该格式而当作错误文本。
+            return "0".equals(message);
+        }
+        // JDK 8 客户端读取新目标：readInt 无法解析 "return code: 0" 文本行。
+        return "java.io.IOException".equals(className) && message.contains("Non-numeric value found");
     }
 }

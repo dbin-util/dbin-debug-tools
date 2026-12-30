@@ -11,8 +11,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.ManagementFactory;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -148,6 +150,85 @@ final class AgentServer {
         return toHex(b);
     }
 
+    /**
+     * 校验 127.0.0.1:port 上确实是在 expectedPid 进程内、使用本次会话令牌启动的 Agent。
+     * 与业务请求相同的零秘密 challenge + kSrv 证明，不发送任何令牌明文。
+     * 仅由启动器在跨 JDK 版本挂载返回码存在歧义时调用，用来区分“Agent 已成功加载”
+     * 与“加载失败”（JDK 8 目标的返回码恒为 0，失败只会写目标 JVM 的 stderr）。
+     */
+    static boolean challengeVerified(int port, String token, String expectedPid) {
+        HttpURLConnection conn = null;
+        try {
+            byte[] serverKey = derive("dbin-srv-v1:", sha256(token.getBytes(StandardCharsets.UTF_8)));
+            String nonce = randomNonce();
+            byte[] body = ("{\"action\":\"challenge\",\"nonce\":\"" + nonce + "\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api").openConnection();
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(2000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            OutputStream out = conn.getOutputStream();
+            try {
+                out.write(body);
+            } finally {
+                out.close();
+            }
+            if (conn.getResponseCode() != 200) {
+                return false;
+            }
+            String text;
+            InputStream in = conn.getInputStream();
+            try {
+                ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                byte[] chunk = new byte[512];
+                int n;
+                while ((n = in.read(chunk)) != -1 && buf.size() < 8192) {
+                    buf.write(chunk, 0, n);
+                }
+                text = new String(buf.toByteArray(), StandardCharsets.UTF_8);
+            } finally {
+                in.close();
+            }
+            Object parsed = Json.parse(text);
+            if (!(parsed instanceof Map)) {
+                return false;
+            }
+            Map<?, ?> answer = (Map<?, ?>) parsed;
+            if (!"SUCCEEDED".equals(answer.get("state")) || !"dbin-agent".equals(answer.get("agent"))) {
+                return false;
+            }
+            if (!(answer.get("pid") instanceof Number)) {
+                return false;
+            }
+            String pid = Long.toString(((Number) answer.get("pid")).longValue());
+            if (expectedPid != null && !expectedPid.isEmpty() && !expectedPid.equals(pid)) {
+                return false;
+            }
+            String proof = answer.get("proof") instanceof String ? (String) answer.get("proof") : "";
+            String expected = hmacHex(serverKey, "server\n" + pid + "\n" + nonce);
+            return constantTimeEquals(proof, expected);
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) {
+            return false;
+        }
+        int diff = 0;
+        for (int i = 0; i < a.length(); i++) {
+            diff |= a.charAt(i) ^ b.charAt(i);
+        }
+        return diff == 0;
+    }
+
     /** Keystream = SHA-256(kEnc || nonceRaw16 || counterBE8) blocks, XORed with data. */
     private static byte[] xorStream(byte[] data, byte[] key, String nonceHex) throws Exception {
         byte[] nonce = fromHex(nonceHex);
@@ -183,6 +264,15 @@ final class AgentServer {
 
     static void start(int port, String token, Instrumentation inst) throws IOException {
         Invoker.instrumentation = inst;
+        try {
+            // TraceSpy 必须先进入 bootstrap，随后 TraceEngine 才能安全链接其 Handler 接口。
+            TraceBootstrap.install(inst);
+            // 初始化只注册回调和检查重转换能力，不会在未开启 Trace 时增强任何业务类。
+            TraceEngine.initialize(inst);
+        } catch (Throwable t) {
+            // Trace 是可选诊断能力，初始化失败不能阻止原有结构化调用服务启动。
+            TraceEngine.disable("Trace 初始化失败：" + safeMsg(t));
+        }
         synchronized (ACTIVE) {
             // Replace any previous instance of our agent in this JVM so re-binding
             // or port changes never leak old HTTP listeners.

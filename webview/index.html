@@ -129,6 +129,13 @@
 
   <!-- 固定在最下方的调用按钮 -->
   <div class="ft" id="call-footer" hidden>
+    <label class="trace-toggle" id="trace-toggle">
+      <input id="trace-enabled" type="checkbox">
+      <span class="trace-toggle__body">
+        <span class="trace-toggle__title">Trace 本次调用</span>
+        <span class="trace-toggle__hint">采集目标方法内部同步调用点耗时，调用结束后自动恢复字节码</span>
+      </span>
+    </label>
     <div class="hint" id="invoke-hint" hidden></div>
     <button class="run-btn" id="btn-invoke" disabled>
       <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1.4v9.2L10.4 6z"/></svg>

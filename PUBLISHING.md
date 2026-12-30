@@ -158,6 +158,13 @@ sha256 = "<签名包 SHA-256>"
 
 ## 4. 版本记录
 
+### 当前未发布开发状态（自研调用点 Trace）
+
+- 内置 Agent 已升级到 `dbin-agent` 1.1.0：`assets/dbin-agent.jar` 311,945 字节，SHA-256 `1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963`；修复 PATH 中 java 与目标 JVM 跨 JDK 版本时挂载误报 `AgentLoadException: 0`（启动器兼容 JDK 8 `tools.jar`，并对跨版本 attach 返回码歧义用会话令牌 challenge 证明确认）。
+- 增加固定哈希并重定位的 ASM 9.7.1、bootstrap TraceSpy 和按次调用点 Trace；不恢复完整 Arthas runtime，也不增加第二个 listener。
+- 当前验证为 99 个 Rust 单测、`scripts/build_agent.py --check`、`scripts/test_trace_e2e.py` 和 `wasm32-wasip2` `cargo check` 通过。
+- `plugin.toml` 版本仍为 0.3.10；正式发布前需确定下一版本号，重新构建、签名并填写对应 wasm/安装包大小与摘要。下方 0.3.10 表格保留已发布产物记录，不应覆盖。
+
 ### 0.3.10（对端身份验证 + 加密信封 + 绑定失效保护）
 
 | 项目 | 值 |

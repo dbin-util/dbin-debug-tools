@@ -93,7 +93,7 @@ public class OrderService {
 
 const JPS: &str = "800 /opt/jenkins/jenkins.war --httpPort=7000\n\
 14294 com.dbin.demoboot3.Demoboot3Application -Dspring.output.ansi.enabled=always\n\
-14391 /Users/dbin/plugin/dbin-agent-1.0.2.jar 14294 8563\n\
+14391 /Users/dbin/plugin/dbin-agent-1.1.0.jar 14294 8563\n\
 20156 com.demo.DemoApp\n\
 20995 jdk.jcmd/sun.tools.jps.Jps -lvm\n";
 
@@ -436,7 +436,7 @@ fn targets_auto_bind_the_project_jvm_and_show_it_as_bound() {
     assert_eq!(target["reason"], "主类匹配");
     assert_eq!(list.iter().find(|p| p["pid"] == "20156").unwrap()["matched"], false);
 
-    // 先 jps -lvm，再 java -jar <私有目录>/dbin-agent-1.0.2.jar <pid> <httpPort>，然后 JSON API 探测。
+    // 先 jps -lvm，再 java -jar <私有目录>/dbin-agent-1.1.0.jar <pid> <httpPort>，然后 JSON API 探测。
     let runs = host.process_runs();
     assert_eq!(runs[0].program, "jps");
     assert_eq!(runs[0].args, ["-lvm"]);
@@ -598,6 +598,49 @@ fn jvm_methods_run_inside_the_bound_jvm_through_structured_agent_api() {
     assert_eq!(invokes[0]["args"], json!(["bob", 7]));
     assert_eq!(invokes[1]["isStatic"], true);
     assert_eq!(invokes[1]["args"], json!([1, 2]));
+}
+
+#[test]
+fn trace_enabled_jvm_invocation_forwards_options_and_returns_a_separate_tree() {
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |payload| {
+        if payload["action"] == "invoke" {
+            assert_eq!(payload["trace"]["enabled"], true);
+            Some(agent_ok(json!({
+                "value": "hi bob 7",
+                "trace": {
+                    "ok": true,
+                    "className": "com.demo.svc.GreetService",
+                    "methodName": "greet",
+                    "costNanos": 1200000,
+                    "instrumentedCalls": 1,
+                    "truncated": false,
+                    "children": [{
+                        "className": "com.demo.repo.UserRepo",
+                        "methodName": "find",
+                        "lineNumber": 42,
+                        "costNanos": 900000
+                    }]
+                }
+            })))
+        } else {
+            None
+        }
+    });
+    host.open_editor(SERVICE_PATH, "java", SERVICE, &[(0, 0, 0, 0)]);
+    let mut plugin = DbinDebugTools::default();
+    send(&mut plugin, &host, json!({"type": "targets"}));
+    let result = send(&mut plugin, &host, json!({
+        "type": "invoke",
+        "method": 0,
+        "tab": "jvm",
+        "params": "{\"name\":\"bob\",\"age\":7}",
+        "trace": { "enabled": true, "maxNodes": 300, "minCostNanos": 100000 }
+    }));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["display"], "hi bob 7");
+    assert_eq!(result["trace"]["children"][0]["methodName"], "find");
 }
 
 #[test]
@@ -1403,5 +1446,6 @@ fn the_rendered_page_inlines_its_stylesheet_and_script() {
     assert!(!page.contains(r#"src="app.js""#), "script src not inlined");
     assert!(page.contains(".toast--ok"), "style.css content missing");
     assert!(page.contains("postMessage"), "app.js content missing");
+    assert!(page.contains("Trace 本次调用") && page.contains("renderTraceNode"), "Trace UI missing");
     assert!(page.trim_end().ends_with("</html>"));
 }
