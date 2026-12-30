@@ -10,3 +10,4 @@
 
 # Local IDE metadata.
 .openidea/
+__pycache__/

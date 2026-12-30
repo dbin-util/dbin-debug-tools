@@ -246,7 +246,7 @@ cp target/wasm32-wasip2/release/dbin_debug_tools.wasm dist/plugin.wasm
 日常未签名打包用 `scripts/pack.py`（只依赖 Python 标准库）：
 
 ```sh
-python3 scripts/pack.py           # 打包现有 dist/plugin.wasm（输出 dbin.debug-tools-0.3.10.oiplugin）
+python3 scripts/pack.py           # 打包现有 dist/plugin.wasm（输出 dbin.debug-tools-0.3.11.oiplugin）
 python3 scripts/pack.py --build   # 先普通 cargo build --release --target wasm32-wasip2 再打包
 ```
 
@@ -256,7 +256,7 @@ python3 scripts/pack.py --build   # 先普通 cargo build --release --target was
 
 ```sh
 openidea-plugin pack . --key allen.key --publisher dbin
-openidea-plugin check dbin.debug-tools-0.3.10.oiplugin
+openidea-plugin check dbin.debug-tools-0.3.11.oiplugin
 openidea-plugin pack .   # 不带 --key 生成未签名包
 ```
 

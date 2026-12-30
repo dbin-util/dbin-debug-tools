@@ -16,7 +16,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "dbin-debug-tools"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "openidea-plugin",
  "serde_json",
@@ -105,6 +105,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
+source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.39#25424465c04c9221a92c02227c905911641d29e3"
 dependencies = [
  "serde",
  "serde_json",

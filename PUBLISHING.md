@@ -119,10 +119,13 @@ API（本机推荐，稳定）：
 2. `POST https://uploads.github.com/repos/dbin-util/dbin-debug-tools/releases/<id>/assets?name=${PKG}`（`Content-Type: application/octet-stream`）。
 3. 核对返回 asset 的 `digest`（`sha256:...`）与 `size` 等于本地签名包（比下载重算更快，CI 端 `fetch` 还会再按 SHA-256 实下校验）。
 
+> 本节与 2.5 的远端步骤已封装进仓库脚本，本地准备好签名包并提交后直接运行：
+> `python3 scripts/publish.py --dry-run` 检查，`python3 scripts/publish.py` 一次完成推送源码与 tag、创建 Release 上传签名包、向注册表提 PR。下面手工步骤保留作为原理与排错参考。
+
 ### 2.5 更新注册表 PR #1118
 
 - 分支：`dbin-util/openidea-plugins` 的 `add-dbin-debug-tools`（PR 作者 `dbin1573`，base `l0ng-ai/openidea-plugins:main`）。
-- 只改 `plugins/dbin.debug-tools.toml` 的 `[[versions]]`（发布期只列当前最新版）：
+- 在 `plugins/dbin.debug-tools.toml` 追加当前版本的 `[[versions]]`（保留旧版本条目；`scripts/publish.py` 会自动追加并开新 PR）：
 
 ```toml
 repository = "https://github.com/dbin-util/dbin-debug-tools"
@@ -158,12 +161,15 @@ sha256 = "<签名包 SHA-256>"
 
 ## 4. 版本记录
 
-### 当前未发布开发状态（自研调用点 Trace）
+### 0.3.11（自研调用点 Trace + HTTP 自定义请求头 + 自动绑定按钮 + 跨版本挂载/模板修复）
 
-- 内置 Agent 已升级到 `dbin-agent` 1.1.0：`assets/dbin-agent.jar` 311,945 字节，SHA-256 `1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963`；修复 PATH 中 java 与目标 JVM 跨 JDK 版本时挂载误报 `AgentLoadException: 0`（启动器兼容 JDK 8 `tools.jar`，并对跨版本 attach 返回码歧义用会话令牌 challenge 证明确认）。
-- 增加固定哈希并重定位的 ASM 9.7.1、bootstrap TraceSpy 和按次调用点 Trace；不恢复完整 Arthas runtime，也不增加第二个 listener。
-- 当前验证为 99 个 Rust 单测、`scripts/build_agent.py --check`、`scripts/test_trace_e2e.py` 和 `wasm32-wasip2` `cargo check` 通过。
-- `plugin.toml` 版本仍为 0.3.10；正式发布前需确定下一版本号，重新构建、签名并填写对应 wasm/安装包大小与摘要。下方 0.3.10 表格保留已发布产物记录，不应覆盖。
+| 项目 | 值 |
+| --- | --- |
+| 源码提交 | `dbin-util/dbin-debug-tools` tag `v0.3.11` |
+| 内置 Agent | `dbin-agent` 1.1.0，`assets/dbin-agent.jar` 311,945 字节，SHA-256 `1a4570833e6ff619b2dfb9dfc29c4fb7154c3c76d098aae8993ded687bd4e963` |
+| `dist/plugin.wasm` | 965,783 字节（约 943.1 KiB），SHA-256 `5b4338a64fb81e1891ae8e9fdcc52b5d1901af6a04d5051a1c34255ac322bcf4` |
+| 签名包 | `dbin.debug-tools-0.3.11.oiplugin` **572,184 字节（558.8 KiB）**，SHA-256 `dcf190d29ce519256faf571f9a8557074b5623b8e728f11862e634cee8c3408c`，`package_digest` `2a09e15e444d16c4ef40a8fb82f550f33d040bd2d71ac1a72c0ff607ec82aa4f` |
+| 验证 | 105 个 Rust 测试通过；内置 Agent `scripts/build_agent.py --check` 通过；新签名包经 OpenSSL Ed25519 公钥验签通过（摘要与官方算法一致） |
 
 ### 0.3.10（对端身份验证 + 加密信封 + 绑定失效保护）
 
