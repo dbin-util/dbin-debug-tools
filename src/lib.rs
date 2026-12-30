@@ -123,6 +123,7 @@ impl Views for DbinDebugTools {
             Some("refresh") | Some("ready") => self.catalog(ctx, true),
             Some("targets") => self.scan_targets(ctx, true),
             Some("bind") => self.on_bind(ctx, &message),
+            Some("auto_bind") => self.auto_bind(ctx),
             Some("unbind") => self.on_unbind(ctx),
             Some("rebind") => self.recheck_binding(ctx),
             Some("preview") => self.preview(ctx, &message),

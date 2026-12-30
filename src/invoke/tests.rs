@@ -114,7 +114,7 @@ fn get_takes_path_variables_out_of_the_json_automatically() {
 fn path_segments_and_query_values_are_percent_encoded() {
     let mut e = ep("getLogin");
     e.params.truncate(1); // 只保留 userId
-    let built = build_http(&e, "GET", "/api/users/{userId}", &obj(r#"{"userId": "张三 / 1", "q": "a b&c=d"}"#), 8080, "").expect("built");
+    let built = build_http(&e, "GET", "/api/users/{userId}", &obj(r#"{"userId": "张三 / 1", "q": "a b&c=d"}"#), 8080, "", &[]).expect("built");
     assert_eq!(call_of(&built).url, "http://127.0.0.1:8080/api/users/%E5%BC%A0%E4%B8%89%20%2F%201?q=a%20b%26c%3Dd");
 }
 
@@ -323,4 +323,44 @@ fn mapped_methods_also_build_a_jvm_call_when_the_tab_asks_for_it() {
     // 未映射的方法不能通过 HTTP 发送。
     let err = build_for(&ep("instanceCall"), &obj(r#"{"a": "x", "b": 1}"#), 8080, "", Some("http")).unwrap_err();
     assert!(err.contains("进程内调用"), "{err}");
+}
+
+#[test]
+fn custom_headers_are_merged_and_override_declared_or_auto_headers() {
+    let e = ep("create");
+    let params = obj(r#"{"id": 1, "X-Tenant": "declared", "item": "x"}"#);
+    let extra = vec![
+        (" X-Tenant ".to_owned(), "override-tenant".to_owned()),
+        ("X-Debug".to_owned(), "1".to_owned()),
+        ("content-type".to_owned(), "application/problem+json".to_owned()),
+        ("   ".to_owned(), "ignored".to_owned()),
+    ];
+    let built = build_http(&e, "POST", "/api/orders/{id}", &params, 8080, "", &extra).expect("built");
+    let call = call_of(&built);
+    let header = |name: &str| {
+        call.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("X-Tenant"), Some("override-tenant"));
+    assert_eq!(header("X-Debug"), Some("1"));
+    assert_eq!(header("Content-Type"), Some("application/problem+json"));
+    assert_eq!(call.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("X-Tenant")).count(), 1);
+    assert_eq!(call.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).count(), 1);
+    let Built::Http { curl, notes, .. } = &built else { panic!("http") };
+    assert!(curl.contains("-H 'X-Debug: 1'"), "{curl}");
+    assert!(notes.iter().any(|n| n.contains("3 个自定义请求头")), "{notes:?}");
+}
+
+#[test]
+fn invalid_custom_headers_are_rejected() {
+    let e = ep("getLogin");
+    let params = obj(r#"{"userId": 1, "roleId": 2}"#);
+    let bad_name = vec![("Bad Name".to_owned(), "x".to_owned())];
+    let err = build_http(&e, "GET", "/api/users/{userId}/roles/{roleId}", &params, 8080, "", &bad_name).unwrap_err();
+    assert!(err.contains("名称不合法"), "{err}");
+    let bad_value = vec![("X-Token".to_owned(), "a\r\nX-Evil: 1".to_owned())];
+    let err = build_http(&e, "GET", "/api/users/{userId}/roles/{roleId}", &params, 8080, "", &bad_value).unwrap_err();
+    assert!(err.contains("不能包含换行符"), "{err}");
 }

@@ -1449,3 +1449,120 @@ fn the_rendered_page_inlines_its_stylesheet_and_script() {
     assert!(page.contains("Trace 本次调用") && page.contains("renderTraceNode"), "Trace UI missing");
     assert!(page.trim_end().ends_with("</html>"));
 }
+
+#[test]
+fn http_tab_custom_headers_reach_the_request_and_preview() {
+    let host = base_host();
+    network(&host, |_| None);
+    let mut plugin = DbinDebugTools::default();
+
+    let headers = json!([
+        {"key": "Authorization", "value": "Bearer abc"},
+        {"key": "X-Trace", "value": "t-1"},
+        {"key": "  ", "value": "unfilled row is skipped"}
+    ]);
+    let preview = send(
+        &mut plugin,
+        &host,
+        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}", "headers": headers}),
+    );
+    assert_eq!(preview["ok"], true, "{preview}");
+    let hs = preview["headers"].as_array().unwrap();
+    assert!(hs.iter().any(|p| p[0] == "Authorization" && p[1] == "Bearer abc"), "{preview}");
+    assert!(hs.iter().any(|p| p[0] == "X-Trace" && p[1] == "t-1"), "{preview}");
+    assert_eq!(hs.len(), 2, "empty header rows are skipped: {preview}");
+    assert!(preview["curl"].as_str().unwrap().contains("-H 'Authorization: Bearer abc'"), "{preview}");
+
+    let result = send(
+        &mut plugin,
+        &host,
+        json!({
+            "type": "invoke", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}",
+            "headers": [{"key": "Authorization", "value": "Bearer abc"}, {"key": "X-Trace", "value": "t-1"}]
+        }),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let req = host
+        .requests()
+        .into_iter()
+        .find(|r| r.url.starts_with("http://127.0.0.1:8080"))
+        .expect("app request");
+    assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer abc"), "{:?}", req.headers);
+    assert!(req.headers.iter().any(|(k, v)| k == "X-Trace" && v == "t-1"), "{:?}", req.headers);
+
+    // 非法请求头名在预览阶段就给出错误，不会发出请求。
+    let bad = send(
+        &mut plugin,
+        &host,
+        json!({"type": "preview", "method": 0, "tab": "http", "params": "{\"userId\":1,\"roleId\":2}",
+               "headers": [{"key": "Bad Name", "value": "x"}]}),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(bad["error"].as_str().unwrap().contains("名称不合法"), "{bad}");
+}
+
+#[test]
+fn auto_bind_button_binds_the_project_jvm_even_when_auto_bind_is_off() {
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |_| None);
+    host.set_setting("autoBind", "false");
+    let mut plugin = DbinDebugTools::default();
+
+    // 自动绑定开关键关闭时，常规扫描不会主动挂载。
+    let scan = send(&mut plugin, &host, json!({"type": "targets"}));
+    assert_eq!(scan["bound"], Value::Null, "{scan}");
+    assert_eq!(scan["settings"]["autoBind"], false);
+    assert!(host.process_runs().iter().all(|r| !is_attach_java_run(r)));
+
+    // 点击「自动绑定」按钮：无视开关，直接绑定唯一匹配的进程。
+    let reply = send(&mut plugin, &host, json!({"type": "auto_bind"}));
+    assert_eq!(reply["type"], "targets");
+    assert_eq!(reply["bound"]["pid"], "14294", "{reply}");
+    assert_eq!(reply["bound"]["app"], "com.dbin.demoboot3.Demoboot3Application");
+    assert_eq!(reply["notice"]["ok"], true);
+    assert!(reply["notice"]["text"].as_str().unwrap().contains("14294"), "{reply}");
+    let target = reply["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pid"] == "14294")
+        .expect("target listed");
+    assert_eq!(target["bound"], true);
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
+
+    // 已绑定时再次点击只提示，不会重复挂载。
+    let again = send(&mut plugin, &host, json!({"type": "auto_bind"}));
+    assert_eq!(again["bound"]["pid"], "14294");
+    assert_eq!(again["notice"]["ok"], true);
+    assert!(again["notice"]["text"].as_str().unwrap().contains("已绑定"), "{again}");
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 1);
+}
+
+#[test]
+fn auto_bind_button_rebinds_after_unbind_and_reports_missing_matches() {
+    let host = host_with_jps(JPS);
+    attach_succeeds(&host);
+    network(&host, |_| None);
+    let mut plugin = DbinDebugTools::default();
+    assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"]["pid"], "14294");
+    assert_eq!(send(&mut plugin, &host, json!({"type": "unbind"}))["bound"], Value::Null);
+    // 普通扫描不会立刻重绑刚被解绑的同一进程……
+    assert_eq!(send(&mut plugin, &host, json!({"type": "targets"}))["bound"], Value::Null);
+    // ……但用户主动点击「自动绑定」可以重新挂载它。
+    let reply = send(&mut plugin, &host, json!({"type": "auto_bind"}));
+    assert_eq!(reply["bound"]["pid"], "14294", "{reply}");
+    assert_eq!(reply["notice"]["ok"], true);
+    assert_eq!(host.process_runs().iter().filter(|r| is_attach_java_run(r)).count(), 2);
+
+    // 没有匹配进程时给出明确提示，不发起挂载。
+    let host2 = host_with_jps("20156 com.demo.DemoApp\n");
+    network(&host2, |_| None);
+    let mut plugin2 = DbinDebugTools::default();
+    let reply = send(&mut plugin2, &host2, json!({"type": "auto_bind"}));
+    assert_eq!(reply["type"], "targets");
+    assert_eq!(reply["bound"], Value::Null);
+    assert_eq!(reply["notice"]["ok"], false);
+    assert!(reply["notice"]["text"].as_str().unwrap().contains("没有找到"), "{reply}");
+    assert!(host2.process_runs().iter().all(|r| r.program != "java"), "no attach attempted");
+}

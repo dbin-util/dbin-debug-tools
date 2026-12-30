@@ -126,7 +126,7 @@
 
   /* 手动绑定 */
   .manual { display: flex; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--line); min-width: 0; }
-  .manual input.ctl--pid { width: 88px; height: 26px; padding: 2px 7px; font: 500 11px/1.4 var(--mono); flex: 0 0 88px; }
+  .manual input.ctl--pid { height: 26px; padding: 2px 7px; font: 500 11px/1.4 var(--mono); flex: 1 1 76px; width: 0; min-width: 56px; }
   .mini-btn { height: 26px; padding: 0 9px; border-radius: 5px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); font-size: 11px; font-weight: 600; flex: none; white-space: nowrap; }
   .mini-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .manual__hint { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -167,6 +167,15 @@
   textarea.ctl { font: 400 11.5px/1.6 var(--mono); resize: vertical; min-height: 92px; tab-size: 2; white-space: pre; overflow: auto; }
   .tiny-btn { margin-left: auto; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); }
   .tiny-btn:hover { color: var(--strong); background: var(--hover); }
+
+  /* HTTP 自定义请求头 */
+  .hdrs__list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .hdr-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  input.ctl--hdr { flex: 1 1 0; width: 0; min-width: 0; height: 26px; padding: 2px 6px; font: 400 11px/1.4 var(--mono); }
+  input.ctl--hk { flex: 0.9 1 0; }
+  input.ctl--hv { flex: 1.3 1 0; }
+  .hdr-del { flex: none; width: 22px; height: 22px; border-radius: 4px; color: var(--muted); font-size: 14px; line-height: 1; }
+  .hdr-del:hover { background: var(--hover); color: var(--danger); }
 
   /* 预览 */
   .port-row { display: flex; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--line); }

@@ -213,8 +213,9 @@ impl DbinDebugTools {
 
     fn preview_built(&mut self, ctx: &Invocation, msg: &Value) -> Result<(invoke::Built, u16, String), String> {
         let tab = msg.get("tab").and_then(Value::as_str);
+        let extra = extra_headers(msg)?;
         let (ep, params, port, context_path) = self.resolve_call(ctx, msg)?;
-        let built = invoke::build_for(&ep, &params, port, &context_path, tab)?;
+        let built = invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &extra)?;
         Ok((built, port, context_path))
     }
 
@@ -234,7 +235,8 @@ impl DbinDebugTools {
             Ok(v) => v,
             Err(error) => return json!({ "type": "result", "ok": false, "error": error }),
         };
-        let built = match invoke::build_for(&ep, &params, port, &context_path, tab) {
+        let extra = extra_headers(msg);
+        let built = match extra.and_then(|headers| invoke::build_for_with_headers(&ep, &params, port, &context_path, tab, &headers)) {
             Ok(b) => b,
             Err(error) => {
                 let mode = match tab {
@@ -378,6 +380,52 @@ impl DbinDebugTools {
             }
         }
     }
+}
+
+/// 解析面板传来的自定义 HTTP 请求头：
+/// `[{"key": "X-Token", "value": "abc"}, ...]`（也接受 `["X-Token", "abc"]` 二元数组）。
+/// 未提供或 null 时为空；空名称的行由 `build_http` 忽略。
+fn extra_headers(msg: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(raw) = msg.get("headers") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = raw
+        .as_array()
+        .ok_or_else(|| "自定义请求头格式错误：headers 必须是数组".to_owned())?;
+    let mut out = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let idx = i + 1;
+        let (key, value) = match item {
+            Value::Object(map) => {
+                let key = map
+                    .get("key")
+                    .or_else(|| map.get("name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("第 {idx} 个自定义请求头缺少名称 key"))?;
+                let value = match map.get("value") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => return Err(format!("第 {idx} 个自定义请求头的值必须是字符串")),
+                };
+                (key, value)
+            }
+            Value::Array(pair) if pair.len() == 2 => {
+                let key = pair[0]
+                    .as_str()
+                    .ok_or_else(|| format!("第 {idx} 个自定义请求头的名称必须是字符串"))?;
+                let value = pair[1]
+                    .as_str()
+                    .ok_or_else(|| format!("第 {idx} 个自定义请求头的值必须是字符串"))?;
+                (key, value)
+            }
+            _ => return Err(format!("第 {idx} 个自定义请求头格式错误：需要 {{key, value}}")),
+        };
+        out.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(out)
 }
 
 fn looks_like_timeout(text: &str) -> bool {

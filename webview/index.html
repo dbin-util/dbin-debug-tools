@@ -37,6 +37,7 @@
           <span class="row__label">手动绑定</span>
           <input class="ctl ctl--pid" id="manual-pid" type="text" inputmode="numeric" autocomplete="off" placeholder="输入 PID" title="输入 Java 进程 PID，按回车或点击绑定">
           <button class="mini-btn" id="btn-manual-bind" title="不依赖自动匹配，直接挂载到指定 PID">绑定</button>
+          <button class="mini-btn" id="btn-auto-bind" title="忽略自动绑定开关，立即扫描 Java 进程并按当前项目自动匹配挂载（无需输入 PID）">自动绑定</button>
           <span class="manual__hint">自动匹配不到时直接填 PID</span>
         </div>
       </div>
@@ -97,6 +98,18 @@
             <input class="ctl ctl--port" id="port" type="number" min="1" max="65535" inputmode="numeric" title="应用 HTTP 端口（自动来自项目配置，可改）">
             <span class="port-row__ctx" id="ctx-path"></span>
           </div>
+        </div>
+      </div>
+
+      <!-- 请求头：仅 HTTP 调用时显示，可添加多个 -->
+      <div class="block" id="headers-block" hidden>
+        <div class="sec">
+          <span>请求头</span>
+          <span class="sec__hint">可选，同名覆盖声明值</span>
+          <button class="tiny-btn" id="btn-add-header" title="添加一个自定义请求头，可添加多个；同名会覆盖声明的请求头和自动 Content-Type">+ 添加</button>
+        </div>
+        <div class="card" id="headers-card">
+          <div class="hdrs__list" id="headers-list"></div>
         </div>
       </div>
 

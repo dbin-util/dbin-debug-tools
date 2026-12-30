@@ -42,7 +42,7 @@
   const TABS = ["jvm", "http"];
   const tabOfMode = (mode) => (mode === "http" ? "http" : "jvm");
 
-  const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false, traceEnabled: false });
+  const newTab = () => ({ selected: null, params: null, preview: null, result: null, busy: false, previewOpen: false, traceEnabled: false, headers: [] });
 
   const state = {
     catalogOk: false,
@@ -62,6 +62,7 @@
     portTouched: false,
     bindingPid: null,
     manualBusy: false,
+    autoBusy: false,
     // 绑定目标后进程卡片折叠；用户仍可展开。
     targetsOpen: false,
     // 「方法」卡片固定在 Tab 下方；下拉框下方的内容默认折叠。
@@ -176,7 +177,9 @@
     } else {
       row.appendChild(el("span", "dot"));
       row.appendChild(el("span", "bound__none", "未绑定目标进程"));
-      if (state.manualBusy) {
+      if (state.autoBusy) {
+        row.appendChild(el("span", "badge badge--pending", "自动绑定中…"));
+      } else if (state.manualBusy) {
         row.appendChild(el("span", "badge badge--pending", "手动挂载中…"));
       } else if (state.bindingPid) {
         row.appendChild(el("span", "badge badge--pending", "挂载中…"));
@@ -227,9 +230,13 @@
       empty.hidden = true;
     }
 
+    const busy = state.manualBusy || state.autoBusy || !!state.bindingPid;
     const manualBtn = $("btn-manual-bind");
-    manualBtn.disabled = state.manualBusy || !!state.bindingPid;
+    manualBtn.disabled = busy;
     manualBtn.textContent = state.manualBusy ? "绑定中…" : "绑定";
+    const autoBtn = $("btn-auto-bind");
+    autoBtn.disabled = busy;
+    autoBtn.textContent = state.autoBusy ? "自动绑定中…" : "自动绑定";
   }
 
   function shortMain(main) {
@@ -369,6 +376,70 @@
     return state.methods.find((m) => m.id === cur().selected) || null;
   }
 
+  // ── HTTP 自定义请求头（仅 HTTP 调用 Tab，可添加多个） ───────────────────────
+  function currentHeaders() {
+    return state.tabs.http.headers
+      .map((r) => ({ key: String(r.key || "").trim(), value: String(r.value || "") }))
+      .filter((r) => r.key !== "");
+  }
+
+  function renderHeaders() {
+    const box = $("headers-block");
+    const list = $("headers-list");
+    const m = current();
+    const show = state.tab === "http" && !!m && m.mode === "http";
+    box.hidden = !show;
+    if (!show) return;
+    list.textContent = "";
+    const rows = state.tabs.http.headers;
+    rows.forEach((row, i) => {
+      const line = el("div", "hdr-row");
+      const key = el("input", "ctl ctl--hdr ctl--hk");
+      key.type = "text";
+      key.placeholder = "Header 名，如 Authorization";
+      key.spellcheck = false;
+      key.autocomplete = "off";
+      key.value = row.key;
+      key.title = "自定义请求头名称；同名（忽略大小写）会覆盖参数 JSON 里声明的 @RequestHeader 或自动 Content-Type";
+      key.addEventListener("input", () => {
+        rows[i].key = key.value;
+        schedulePreview();
+      });
+      const value = el("input", "ctl ctl--hdr ctl--hv");
+      value.type = "text";
+      value.placeholder = "值";
+      value.spellcheck = false;
+      value.autocomplete = "off";
+      value.value = row.value;
+      value.title = "自定义请求头的值";
+      value.addEventListener("input", () => {
+        rows[i].value = value.value;
+        schedulePreview();
+      });
+      const del = el("button", "hdr-del", "×");
+      del.type = "button";
+      del.title = "删除这个请求头";
+      del.addEventListener("click", () => {
+        rows.splice(i, 1);
+        renderHeaders();
+        schedulePreview(0);
+      });
+      line.appendChild(key);
+      line.appendChild(value);
+      line.appendChild(del);
+      list.appendChild(line);
+    });
+    if (rows.length === 0) list.appendChild(el("div", "hint", "未添加自定义请求头；点击右上角「+ 添加」可增加多个"));
+  }
+
+  function addHeader() {
+    state.tabs.http.headers.push({ key: "", value: "" });
+    renderHeaders();
+    const keys = $("headers-list").querySelectorAll(".ctl--hk");
+    const last = keys[keys.length - 1];
+    if (last) last.focus();
+  }
+
   function syncParamsBox() {
     const t = cur();
     $("params").value = t.params === null || t.params === undefined ? "" : t.params;
@@ -382,6 +453,7 @@
     renderTabs();
     renderMethods();
     renderMethodMeta();
+    renderHeaders();
     renderPreview();
     renderResult();
     updateInvokeState();
@@ -694,7 +766,9 @@
   function sendPreview() {
     const m = current();
     if (!m || !state.catalogOk) return;
-    host.send({ type: "preview", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() });
+    const message = { type: "preview", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() };
+    if (state.tab === "http") message.headers = currentHeaders();
+    host.send(message);
   }
 
   function invoke() {
@@ -706,6 +780,7 @@
     renderResult();
     updateInvokeState();
     const message = { type: "invoke", method: m.id, tab: state.tab, params: $("params").value, port: currentPort() };
+    if (state.tab === "http") message.headers = currentHeaders();
     if (state.tab === "jvm" && t.traceEnabled) {
       message.trace = { enabled: true, maxNodes: 300, minCostNanos: 100000 };
     }
@@ -737,6 +812,16 @@
     state.bindingPid = null;
     renderTargets();
     host.send({ type: "bind", pid, manual: true });
+  }
+
+  // ── 自动绑定（按当前项目匹配唯一最佳 Java 进程并挂载） ───────────────────────
+  function autoBind() {
+    if (state.autoBusy || state.manualBusy || state.bindingPid) return;
+    state.autoBusy = true;
+    state.manualBusy = false;
+    state.bindingPid = null;
+    renderTargets();
+    host.send({ type: "auto_bind" });
   }
 
   // ── 接收消息 ────────────────────────────────────────────────────────────────
@@ -843,6 +928,7 @@
         applySettings(msg.settings);
         state.bindingPid = null;
         state.manualBusy = false;
+        state.autoBusy = false;
         renderTargets();
         if (current()) {
           state.tabs[state.tab].preview = null;
@@ -857,6 +943,7 @@
         state.bound = msg.bound || null;
         state.bindingPid = null;
         state.manualBusy = false;
+        state.autoBusy = false;
         if (Array.isArray(msg.list)) state.list = msg.list;
         if (msg.project) state.project = msg.project;
         applySettings(msg.settings);
@@ -980,12 +1067,14 @@
       }
     });
     $("btn-invoke").addEventListener("click", invoke);
+    $("btn-add-header").addEventListener("click", addHeader);
     $("trace-enabled").addEventListener("change", (event) => {
       // Trace 只属于 JVM Tab 的本次调用状态，切换到 HTTP 不会发送该配置。
       state.tabs.jvm.traceEnabled = !!event.target.checked;
       updateInvokeState();
     });
     $("btn-manual-bind").addEventListener("click", manualBind);
+    $("btn-auto-bind").addEventListener("click", autoBind);
     $("manual-pid").addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -1008,6 +1097,7 @@
     renderTabs();
     renderTargets();
     renderMethodMeta();
+    renderHeaders();
     $("params-block").hidden = true;
     $("result-block").hidden = true;
     $("preview-toggle").hidden = true;

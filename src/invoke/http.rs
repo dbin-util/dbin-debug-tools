@@ -40,6 +40,18 @@ fn param_text(v: &Value) -> Option<String> {
     }
 }
 
+/// RFC 7230 请求头名称：非空且全部是 token 字符。
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -68,7 +80,15 @@ fn join_url(port: u16, context_path: &str, path: &str, query: &str) -> String {
 }
 
 /// 用 `params` 为 `ep` 构造 HTTP 调用。
-pub fn build_http(ep: &Endpoint, verb: &str, path: &str, params: &Value, port: u16, context_path: &str) -> Result<Built, String> {
+pub fn build_http(
+    ep: &Endpoint,
+    verb: &str,
+    path: &str,
+    params: &Value,
+    port: u16,
+    context_path: &str,
+    extra_headers: &[(String, String)],
+) -> Result<Built, String> {
     let obj = as_object(params)?;
     let mut consumed: Vec<Consumed> = Vec::new();
     let mut used: Vec<String> = Vec::new();
@@ -187,6 +207,32 @@ pub fn build_http(ep: &Endpoint, verb: &str, path: &str, params: &Value, port: u
     if body.is_some() {
         headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
     }
+
+    // 5. 用户手动填写的自定义请求头：空名称的行忽略，同名（忽略大小写）覆盖已声明的请求头或自动 Content-Type。
+    let mut applied = 0usize;
+    for (raw_name, value) in extra_headers {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !valid_header_name(name) {
+            return Err(format!(
+                "自定义请求头名称不合法：{raw_name}（只能包含字母、数字和 - _ . 等 ASCII 符号，不能有空格、冒号或换行）"
+            ));
+        }
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(format!("自定义请求头 {name} 的值不能包含换行符或空字符"));
+        }
+        match headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            Some((_, existing)) => *existing = value.clone(),
+            None => headers.push((name.to_owned(), value.clone())),
+        }
+        applied += 1;
+    }
+    if applied > 0 {
+        notes.push(format!("附加了 {applied} 个自定义请求头（同名覆盖）"));
+    }
+
     let call = HttpCall { verb: verb.to_ascii_uppercase(), url, headers, body };
     let curl = curl_of(&call);
     Ok(Built::Http { call, curl, consumed, notes })

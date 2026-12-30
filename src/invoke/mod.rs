@@ -108,12 +108,13 @@ fn short(v: &str) -> String {
     format!("{cut}…")
 }
 
-/// 按 `ep` 的要求构造调用。
+/// 按 `ep` 的要求构造调用（仅测试辅助；面板请求走 `build_for_with_headers`）。
+#[cfg(test)]
 pub fn build(ep: &Endpoint, params: &Value, port: u16, context_path: &str) -> Result<Built, String> {
     match &ep.mode {
         Mode::Http { verb, paths } => {
             let path = paths.first().map(String::as_str).unwrap_or("/");
-            build_http(ep, verb, path, params, port, context_path)
+            build_http(ep, verb, path, params, port, context_path, &[])
         }
         Mode::Jvm => build_jvm(ep, params),
     }
@@ -122,6 +123,7 @@ pub fn build(ep: &Endpoint, params: &Value, port: u16, context_path: &str) -> Re
 /// 根据当前面板 Tab 构造调用：`"http"` 构造真实 HTTP 请求（仅限映射端点），
 /// `"jvm"` 构造进程内直调请求（任意 public 方法，包括 Controller 映射方法）。
 /// 未指定 Tab 时沿用端点的主模式。
+#[cfg(test)]
 pub fn build_for(
     ep: &Endpoint,
     params: &Value,
@@ -129,16 +131,35 @@ pub fn build_for(
     context_path: &str,
     tab: Option<&str>,
 ) -> Result<Built, String> {
+    build_for_with_headers(ep, params, port, context_path, tab, &[])
+}
+
+/// 与 `build_for` 相同，但 HTTP 调用时附带用户在面板「请求头」里手动填写的自定义请求头。
+/// 自定义请求头同样名（忽略大小写）覆盖方法上声明的 `@RequestHeader` 和自动添加的 `Content-Type`。
+pub fn build_for_with_headers(
+    ep: &Endpoint,
+    params: &Value,
+    port: u16,
+    context_path: &str,
+    tab: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Result<Built, String> {
     match tab {
         Some("jvm") => build_jvm(ep, params),
         Some("http") => match &ep.mode {
             Mode::Http { verb, paths } => {
                 let path = paths.first().map(String::as_str).unwrap_or("/");
-                build_http(ep, verb, path, params, port, context_path)
+                build_http(ep, verb, path, params, port, context_path, extra_headers)
             }
             Mode::Jvm => Err("这个方法没有 Spring 映射注解，不能通过 HTTP 调用；请切到「进程内调用」".to_owned()),
         },
-        _ => build(ep, params, port, context_path),
+        _ => match &ep.mode {
+            Mode::Http { verb, paths } => {
+                let path = paths.first().map(String::as_str).unwrap_or("/");
+                build_http(ep, verb, path, params, port, context_path, extra_headers)
+            }
+            Mode::Jvm => build_jvm(ep, params),
+        },
     }
 }
 

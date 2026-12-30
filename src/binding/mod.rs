@@ -11,6 +11,7 @@ use openidea_plugin::Invocation;
 use serde_json::{Value, json};
 
 use crate::agent;
+use crate::analysis::project::ProjectInfo;
 use crate::state::{Bound, DbinDebugTools, Settings, bound_json, settings, settings_json, window_key};
 
 /// 被绑定的内置 Agent 会话是否仍在原端口响应，且认可本窗口持有的令牌并属于同一 JVM。
@@ -20,50 +21,72 @@ fn binding_intact(bound: &Bound) -> bool {
 }
 
 impl DbinDebugTools {
+    /// 已绑定进程退出、内置 Agent 停止，或其端口被其它服务/会话占用后，该绑定不再有效；
+    /// 同时为仍有效的绑定补全运行期端口 / context-path / Jackson 探测。
+    fn refresh_binding_state(&mut self, ctx: &Invocation) {
+        let w = self.window_mut(ctx);
+        if let Some(bound) = &w.bound {
+            if !binding_intact(bound) {
+                w.bound = None;
+            }
+        }
+        // 应用可能在绑定之后才完成启动：刷新时重试运行期端口 / Jackson 探测，直到成功。
+        if let Some(bound) = &mut w.bound {
+            if bound.detected_port.is_none() {
+                bound.detected_port = agent::detect_app_port(bound.http_port, Some(&bound.pid), &bound.token);
+            }
+            if bound.detected_context.is_none() {
+                bound.detected_context = agent::detect_context_path(bound.http_port, Some(&bound.pid), &bound.token);
+            }
+            if !bound.json_ready {
+                bound.json_ready = agent::jackson_ready(bound.http_port, Some(&bound.pid), &bound.token);
+            }
+        }
+    }
+
+    /// 组装 `targets` 响应（可附带扫描错误和提示条）。
+    fn targets_reply(
+        &self,
+        ctx: &Invocation,
+        info: &ProjectInfo,
+        s: &Settings,
+        targets: &[agent::Target],
+        error: Option<String>,
+        notice: Option<Value>,
+    ) -> Value {
+        let bound = self.window(ctx).and_then(|w| w.bound.as_ref()).cloned();
+        let bound_pid = bound.as_ref().map(|b| b.pid.clone());
+        let list: Vec<Value> = targets.iter().map(|t| t.to_json(bound_pid.as_deref())).collect();
+        let app_port = self.default_port(ctx, info);
+        let context_path = self.context_path(ctx, info);
+        let mut message = json!({
+            "type": "targets",
+            "list": list,
+            "bound": bound.as_ref().map(bound_json),
+            "project": info.to_json(),
+            "settings": settings_json(s, app_port, &context_path),
+        });
+        if let Some(err) = error {
+            message["list"] = json!([]);
+            message["error"] = Value::String(err);
+        }
+        if let Some(notice) = notice {
+            message["notice"] = notice;
+        }
+        message
+    }
+
     /// 扫描 JVM，可选择自动绑定当前工程的进程，返回 `targets` 消息
     /// （带描述自动绑定结果的 `notice`）。
     pub(crate) fn scan_targets(&mut self, ctx: &Invocation, allow_auto: bool) -> Value {
         let info = self.reload_project(ctx);
         let s = settings();
-
-        // 已绑定进程退出、内置 Agent 停止，或其端口被其它服务/会话占用后，该绑定不再有效。
-        {
-            let w = self.window_mut(ctx);
-            if let Some(bound) = &w.bound {
-                if !binding_intact(bound) {
-                    w.bound = None;
-                }
-            }
-            // 应用可能在绑定之后才完成启动：刷新时重试运行期端口 / Jackson 探测，直到成功。
-            if let Some(bound) = &mut w.bound {
-                if bound.detected_port.is_none() {
-                    bound.detected_port = agent::detect_app_port(bound.http_port, Some(&bound.pid), &bound.token);
-                }
-                if bound.detected_context.is_none() {
-                    bound.detected_context = agent::detect_context_path(bound.http_port, Some(&bound.pid), &bound.token);
-                }
-                if !bound.json_ready {
-                    bound.json_ready = agent::jackson_ready(bound.http_port, Some(&bound.pid), &bound.token);
-                }
-            }
-        }
+        self.refresh_binding_state(ctx);
 
         let mut notice: Option<Value> = None;
         let targets = match agent::list_targets(&info) {
             Ok(list) => list,
-            Err(err) => {
-                let bound = self.window(ctx).and_then(|w| w.bound.as_ref()).map(bound_json);
-                let app_port = self.default_port(ctx, &info);
-                let context_path = self.context_path(ctx, &info);
-                return json!({
-                    "type": "targets",
-                    "list": [],
-                    "bound": bound,
-                    "project": info.to_json(),
-                    "settings": settings_json(&s, app_port, &context_path),
-                    "error": err,
-                });
-            }
+            Err(err) => return self.targets_reply(ctx, &info, &s, &[], Some(err), None),
         };
 
         let has_bound = self.window(ctx).and_then(|w| w.bound.as_ref()).is_some();
@@ -88,22 +111,60 @@ impl DbinDebugTools {
             }
         }
 
-        let bound = self.window(ctx).and_then(|w| w.bound.as_ref()).cloned();
-        let bound_pid = bound.as_ref().map(|b| b.pid.clone());
-        let list: Vec<Value> = targets.iter().map(|t| t.to_json(bound_pid.as_deref())).collect();
-        let app_port = self.default_port(ctx, &info);
-        let context_path = self.context_path(ctx, &info);
-        let mut message = json!({
-            "type": "targets",
-            "list": list,
-            "bound": bound.as_ref().map(bound_json),
-            "project": info.to_json(),
-            "settings": settings_json(&s, app_port, &context_path),
-        });
-        if let Some(notice) = notice {
-            message["notice"] = notice;
+        self.targets_reply(ctx, &info, &s, &targets, None, notice)
+    }
+
+    /// 用户点击面板上的「自动绑定」：无视 autoBind 开关和之前的解绑 / 失败记录，
+    /// 立即扫描 Java 进程并绑定当前项目唯一匹配的 JVM。
+    pub(crate) fn auto_bind(&mut self, ctx: &Invocation) -> Value {
+        let info = self.reload_project(ctx);
+        let s = settings();
+        self.refresh_binding_state(ctx);
+
+        if let Some(bound) = self.window(ctx).and_then(|w| w.bound.as_ref()) {
+            let notice = json!({
+                "ok": true,
+                "text": format!("当前已绑定 PID {}（{}），无需重复自动绑定；如需切换请展开「切换进程」", bound.pid, bound.app),
+            });
+            return self.targets_reply(ctx, &info, &s, &[], None, Some(notice));
         }
-        message
+
+        let targets = match agent::list_targets(&info) {
+            Ok(list) => list,
+            Err(err) => {
+                let notice = json!({
+                    "ok": false,
+                    "text": format!("自动绑定失败：{err}；可在下方手动输入 PID 绑定"),
+                });
+                return self.targets_reply(ctx, &info, &s, &[], Some(err), Some(notice));
+            }
+        };
+
+        let notice = match agent::auto_candidate(&targets) {
+            None => {
+                let matched = targets.iter().filter(|t| t.matched()).count();
+                let text = if matched > 1 {
+                    "自动绑定失败：有多个得分相同的匹配进程，无法确定要绑定哪一个；请从进程列表选择或手动输入 PID"
+                } else {
+                    "自动绑定失败：没有找到与当前项目匹配的 Java 进程；请从进程列表选择或手动输入 PID 绑定"
+                };
+                json!({ "ok": false, "text": text })
+            }
+            Some(cand) => match self.bind(ctx, &cand.pid, &cand.main, &cand.args, false) {
+                Ok(bound) => {
+                    self.window_mut(ctx).auto_tried = Some(bound.pid.clone());
+                    json!({
+                        "ok": true,
+                        "text": format!("已自动绑定 PID {}（{}），Agent 仅监听回环并已启用令牌鉴权", bound.pid, cand.reason),
+                    })
+                }
+                Err(err) => {
+                    json!({ "ok": false, "text": format!("自动绑定 PID {} 失败：{err}；可手动输入 PID 绑定", cand.pid) })
+                }
+            },
+        };
+
+        self.targets_reply(ctx, &info, &s, &targets, None, Some(notice))
     }
 
     /// 另一个窗口是否仍持有该 HTTP 端口的有效绑定（且本窗口不共享同一份绑定）。
